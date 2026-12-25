@@ -21,3 +21,20 @@ test "an answer of GitHub becomes a load" {
 test "only a name of a repository goes to gh" {
     assert is_name("omacom/omarchy") && !is_name("omarchy") && !is_name("a/b/c") && !is_name("a/b?x=1") && !is_name("--x/y") && !is_name("/b")
 }
+
+test "a name comes from a link or an address" {
+    for text in ["omacom/omarchy", " https://github.com/omacom/omarchy ", "github.com/omacom/omarchy/pulls?q=x", "git@github.com:omacom/omarchy.git", "https://www.github.com/omacom/omarchy#top"] {
+        assert name_in(text) == .Some("omacom/omarchy")
+    }
+    assert name_in("omarchy") is .None && name_in("") is .None && name_in("https://github.com/") is .None && name_in("a b/c") is .None
+}
+
+priv const PEEKS: str = r#"{"data":{"viewer":{"login":"me"},"r0":{"nameWithOwner":"a/b","open":{"totalCount":9},"pullRequests":{"nodes":[
+{"updatedAt":"2026-12-25T10:00:00Z","state":"OPEN","isDraft":false,"reviewDecision":null,"author":{"login":"bo"},"reviewRequests":{"nodes":[{"requestedReviewer":{"login":"me"}}]}},
+{"updatedAt":"2026-12-25T09:00:00Z","state":"OPEN","isDraft":false,"reviewDecision":"CHANGES_REQUESTED","author":{"login":"me"},"reviewRequests":{"nodes":[]}},
+{"updatedAt":"2026-12-25T08:00:00Z","state":"MERGED","isDraft":false,"reviewDecision":null,"author":null,"reviewRequests":{"nodes":[{"requestedReviewer":{"login":"me"}}]}}]}},"r1":null}}"#
+
+test "a peek counts what needs the user and skips a repository that is gone" {
+    let l = parse_peeks(std.bytes.of_str(PEEKS).view_of(), 2) catch { std.json.Bad { .. } => { assert false; return } }
+    assert l.len() == 1 && l[0].name == "a/b" && l[0].open == 9 && l[0].needs == 2 && l[0].changes.len() == 3
+}

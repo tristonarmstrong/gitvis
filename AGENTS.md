@@ -4,7 +4,7 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 
 - `pkg/flow`: the events, the pull request rules, the layout (events to rows and lanes) and the sample. It has no UI types.
 - `pkg/github`: loads a repository through the program `gh` (one GraphQL request) and the files of a pull request. `gh` keeps the login.
-- `app`: the window. `live.blood` has the worker that loads every 15 seconds. `state.blood` has the messages, `timeline.blood` the lanes and cards, `panel.blood` the pull request view.
+- `app`: the window. `live.blood` has the worker that loads every 15 seconds. `state.blood` has the messages, `timeline.blood` the lanes and cards, `panel.blood` the pull request view, `pick.blood` the list of repositories, `loading.blood` the gray rows of the first load, `store.blood` the saved files.
 - `pkg/sound`: `cues.blood` makes the sounds with `audio.sfx` from Blood. `c/speaker.c` mixes and plays them through ALSA.
 - `pkg/ui`, `pkg/abi`: copies from `~/Projects/hemoshot` without tests. Do not edit them. One exception, approved by the user: `ui_gpu_resize` in `pkg/ui/linux/wgpu_linux.c` builds the surface of a window only with the next frame. Keep it when you copy again.
 
@@ -12,6 +12,7 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 
 - Build: `./build.sh`, then `build/gitvis` or `build/gitvis --busy`.
 - Install for this user, with the icon and the app menu entry: `./install.sh`. Remove: `./install.sh --remove`.
+- `build/gitvis` opens the list of repositories. The sample `rider-app` is its last row.
 - Real repository: `build/gitvis OWNER/NAME`, and `build/gitvis --shots DIR OWNER/NAME` for pictures.
 - Tests: `tools/b test pkg/github/`, `tools/b test pkg/flow/`, `tools/b test pkg/sound/`, and `tools/b test app/ --engine vm`. The native engine does not find `libwgpu_native.so`.
 - Sounds as WAV files: `build/gitvis --sounds DIR`.
@@ -26,6 +27,14 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 - Accept and Merge are two steps. Send back needs a reason.
 - New events wait while the user reads older rows.
 - Use the widgets and colors of `ui.kit`. Make a control only if the kit has none. Exception: Accept and Merge are green, because the primary button of the kit is red.
+- The list of repositories is a timeline too: the field is above "now", the visits are below it, the newest first. A removed repository has Undo. After that, its saved answer goes too.
+- A repository goes into the list when the user asks for it, not when the answer comes. A name that GitHub does not have goes out again.
+- In a real repository, each commit on main has its own row. Some projects, such as `torvalds/linux`, have no pull requests.
+- The first load has two steps at the same time: 5 pull requests (about 1 s), then 40 (5 to 7 s). Gray rows and growing lines show until the first answer.
+- A repository from the list opens at once with the answer of the last visit, a little dark. It becomes bright when the new answer is here.
+- While a repository loads, the head shows the pill "Syncing" and a light runs along its lower edge. Then the pill shows the result for 4 seconds, for example "12 new since your last visit". The small loads every 15 seconds show nothing.
+- The files are in `$XDG_STATE_HOME/gitvis` or `~/.local/state/gitvis`: `watched.json` and one answer for each repository. For a test, set `XDG_STATE_HOME` to a scratch folder.
+- In a real repository, the color of a branch comes from the number of its pull request, so it is the same after each load.
 - The theme is dark. Sound, live events and the wide spacing are always on. Do not add switches for them.
 - The layout is our own: the strip "Needs you", cards in the timeline, and a panel at the side. The video from the user gives ideas only. Do not copy it.
 - Each decision shows a message with Undo for 7 seconds.

@@ -1,0 +1,304 @@
+/// The first screen: a field for a repository, and the repositories that the user watched. It is a timeline too:
+/// the new repository is above "now", and the visits are below.
+namespace gitvis
+
+priv const PICK_LEFT: f32 = 112.0
+priv const PICK_TRUNK: f32 = 68.0
+priv const PICK_NOW: f32 = 164.0
+priv const PICK_ROW: f32 = 72.0
+/// The place of the first repository.
+priv const PICK_LIST: f32 = 214.0
+priv const FIND_W: f32 = 560.0
+/// The oldest repositories leave a full list.
+priv const MOST_WATCHED: u64 = 30
+
+pub struct Pick {
+    pub field: ui.TextField = ui.TextField {}
+    /// Why the last name did not work.
+    pub error: str = ""
+    /// The last visit is first.
+    pub list: Vec<Watched> = []
+    /// What GitHub told about the list.
+    pub news: Vec<github.Peek> = []
+    /// The repository that left the list, and its place.
+    pub gone: Option<(Watched, u64)> = .None
+    pub drops: u64 = 0
+    /// The repositories whose saved answers must go.
+    pub trash: Vec<str> = []
+    pub now_s: i64 = 0
+    /// The list is newer than its file.
+    pub dirty: bool = false
+}
+
+priv fn Pick.place_of(p: Pick, name: str) -> Option<u64> {
+    for i in 0..p.list.len() { if p.list[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The end of the last visit in seconds.
+fn Pick.last_seen(p: Pick, name: str) -> Option<i64> { if p.place_of(name) is .Some(i) { .Some(p.list[i].seen_s) } else { .None } }
+
+/// The repositories that fit the text in the field, as places in the list.
+pub fn Pick.hits(p: Pick) -> Vec<u64> {
+    // The text of an error is not a search.
+    let text = if p.error != "" { "" } else { std.text.ascii_lower_str(github.name_in(p.field.value) ?? p.field.value.trim().clone()) }
+    let out: Vec<u64> = []
+    for i in 0..p.list.len() { if std.text.ascii_lower_str(p.list[i].name).contains(text) { out.push(i) } }
+    out
+}
+
+/// The repository that Enter opens: the name in the field, or the only one that fits.
+pub fn Pick.wanted(p: Pick) -> Option<str> {
+    let hits = p.hits()
+    if github.name_in(p.field.value) is .Some(name) {
+        // The list has the correct capital letters.
+        let low = std.text.ascii_lower_str(name)
+        for i in hits { if std.text.ascii_lower_str(p.list[i].name) == low { return .Some(p.list[i].name.clone()) } }
+        return .Some(name)
+    }
+    if p.field.value.trim() != "" && p.error == "" && hits.len() == 1 { .Some(p.list[hits[0]].name.clone()) } else { .None }
+}
+
+/// The user asks for this repository, so it is in the list from now on, also if the user leaves before the answer.
+fn Pick.ask(mut p: Pick, name: str, now_s: i64) {
+    let one = if p.place_of(name) is .Some(i) { p.list[i].clone() } else { Watched { name: name.clone(), color: p.free_color(), seen_s: now_s, waits: true } }
+    p.lead(move one)
+    p.dirty = true
+}
+
+/// GitHub does not have this name, so it leaves the list if it never had an answer.
+fn Pick.refuse(mut p: Pick, name: str) {
+    let list = p.list.filter { w => w.name != name || !w.waits }
+    if list.len() != p.list.len() { p.dirty = true }
+    p.list = move list
+}
+
+/// Puts a repository at the top of the list.
+priv fn Pick.lead(mut p: Pick, move one: Watched) {
+    let next: Vec<Watched> = [one.clone()]
+    for w in p.list { if w.name != one.name && next.len() < MOST_WATCHED { next.push(w.clone()) } }
+    p.list = move next
+}
+
+priv fn Pick.free_color(p: Pick) -> u64 {
+    let color: u64 = 0
+    while color < BRANCHES.len() - 1 && p.has_color(color) { color += 1 }
+    color
+}
+
+/// The user sees this repository now, so it goes to the top of the list.
+fn Pick.saw(mut p: Pick, name: str, now_s: i64, open: u64, needs: u64) {
+    let color: u64 = 0
+    if p.place_of(name) is .Some(i) {
+        color = p.list[i].color
+        // The file does not need each load.
+        if i > 0 || p.list[i].waits { p.dirty = true }
+    } else {
+        color = p.free_color()
+        p.dirty = true
+    }
+    p.lead(Watched { name: name.clone(), color, seen_s: now_s, open })
+    let news = p.news.filter { n => n.name != name }
+    news.push(github.Peek { name: name.clone(), open, needs })
+    p.news = move news
+}
+
+priv fn Pick.has_color(p: Pick, color: u64) -> bool {
+    for w in p.list { if w.color == color { return true } }
+    false
+}
+
+/// Takes the news of GitHub about the list.
+fn Pick.hear(mut p: Pick, list: Vec<github.Peek>) { p.news = list.clone() }
+
+fn Pick.drop(mut p: Pick, name: str) {
+    let .Some(i) = p.place_of(name) else { return }
+    p.forget()
+    p.gone = .Some((p.list[i].clone(), i))
+    p.list = p.list.filter { w => w.name != name }
+    p.drops += 1
+    p.dirty = true
+}
+
+/// The dropped repository cannot come back any more.
+fn Pick.forget(mut p: Pick) {
+    if std.mem.replace(mut p.gone, .None) is .Some(old) && p.place_of(old.0.name) is .None { p.trash.push(old.0.name.clone()) }
+}
+
+/// Puts the last dropped repository back.
+fn Pick.keep(mut p: Pick) {
+    let .Some(old) = std.mem.replace(mut p.gone, .None) else { return }
+    let list: Vec<Watched> = []
+    for w in p.list {
+        if list.len() == old.1 { list.push(old.0.clone()) }
+        list.push(w.clone())
+    }
+    if list.len() == p.list.len() { list.push(old.0.clone()) }
+    p.list = move list
+    p.dirty = true
+}
+
+/// The words on the right of a repository: what needs the user, and the pull requests that changed after the last visit.
+fn Pick.marks(p: Pick, w: Watched) -> (u64, u64, u64) {
+    for n in p.news {
+        if n.name != w.name { continue }
+        let changed: u64 = 0
+        for t in n.changes { if t > w.seen_s { changed += 1 } }
+        return (n.open, n.needs, changed)
+    }
+    (w.open, 0, 0)
+}
+
+priv fn find_id() -> ui.Id { ui.key("root").child("page").child("pick").child("find").child("box").child("field") }
+
+priv fn open_words(n: u64) -> str { if n == 0 { "No open pull requests" } else if n == 1 { "1 open pull request" } else { "$n open pull requests" } }
+
+/// The place of a part of the screen.
+priv fn spot(x: f32, y: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } } }
+
+priv fn logo(mut v: ui.View<Msg>, size: f32) {
+    v.stack("logo", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: .Some(edge()), radius: size * 0.25 }) }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: size, h: size }) { mut c =>
+            // The numbers are from data/gitvis.svg. Its square goes from 8 to 120.
+            let k = size / 112.0
+            mark(mut c, k)
+        }
+    }
+}
+
+priv fn mark_pt(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new((x - 8.0) * k, (y - 8.0) * k) }
+
+priv fn mark(mut c: ui.canvas.Ctx, k: f32) {
+    let light = ui.canvas.StrokeStyle { ink: ink(), width: 8.0 * k, caps: ui.CAP_ROUND }
+    let red = ui.canvas.StrokeStyle { ink: rgb(0xff3b30), width: 8.0 * k, caps: ui.CAP_ROUND }
+    c.line(mark_pt(k, 49.0, 32.0), mark_pt(k, 79.0, 32.0), light)
+    c.line(mark_pt(k, 35.0, 46.0), mark_pt(k, 35.0, 83.0), light)
+    c.line(mark_pt(k, 49.0, 97.0), mark_pt(k, 79.0, 97.0), light)
+    c.line(mark_pt(k, 93.0, 83.0), mark_pt(k, 93.0, 79.0), light)
+    let quarter: f32 = 1.5708
+    c.arc(mark_pt(k, 49.0, 46.0), 14.0 * k, 2.0 * quarter, 3.0 * quarter, light)
+    c.arc(mark_pt(k, 79.0, 46.0), 14.0 * k, 3.0 * quarter, 4.0 * quarter, light)
+    c.arc(mark_pt(k, 49.0, 83.0), 14.0 * k, quarter, 2.0 * quarter, light)
+    c.arc(mark_pt(k, 79.0, 83.0), 14.0 * k, 0.0, quarter, light)
+    c.arc(mark_pt(k, 81.0, 78.0), 12.0 * k, 3.0 * quarter, 4.0 * quarter, red)
+    c.line(mark_pt(k, 81.0, 66.0), mark_pt(k, 74.0, 66.0), red)
+    c.arc(mark_pt(k, 63.0, 66.0), 10.0 * k, 0.0, 4.0 * quarter, red)
+}
+
+/// A button with a drawn sign. `name` is for a screen reader and does not show.
+priv fn sign_button(mut v: ui.View<Msg>, key: str, name: str, cross: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(36.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(edge()), color: .Some(ui.Color.clear()), radius: 8.0, font: ui.Font.sized(1.0, ui.FACE_REGULAR), focus_for: v.scope_id().child("press") })
+        v.button_box("press", name, .Fill, .Fill, st, move msg)
+        v.canvas_static("sign", ui.Size { w: 36.0, h: 36.0 }) { mut c => if cross { cross_sign(mut c) } else { arrow_sign(mut c) } }
+    }
+}
+
+priv fn cross_sign(mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { ink: soft(), width: 1.6, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(13.0, 13.0), ui.canvas.Pt.new(23.0, 23.0), st)
+    c.line(ui.canvas.Pt.new(23.0, 13.0), ui.canvas.Pt.new(13.0, 23.0), st)
+}
+
+priv fn arrow_sign(mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { ink: ink(), width: 1.8, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(20.5, 12.5), ui.canvas.Pt.new(15.0, 18.0), st)
+    c.line(ui.canvas.Pt.new(15.0, 18.0), ui.canvas.Pt.new(20.5, 23.5), st)
+}
+
+priv fn find(mut v: ui.View<Msg>, s: State, w: f32) {
+    let ready = s.pick.wanted() is .Some(_)
+    let wide = std.num.min(FIND_W, w - PICK_LEFT - 130.0)
+    v.row("find", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: PICK_LEFT, top: 62.0 } }) { mut v =>
+        v.stack("box", ui.Box { w: .Fixed(wide), h: .Fixed(52.0) }) { mut v =>
+            let st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0), radius: 8.0, bg: .Some(paper()), color: .Some(if s.pick.field.value == "" { soft() } else { ink() }), caret_ink: .Some(ink()), border_w: 1.0, border: .Some(theme().subtle.with_alpha(0.6)), font: ui.Font.sized(15.0, ui.FACE_REGULAR), focus_for: v.scope_id().child("field") })
+            // An empty field shows its name.
+            v.text_field("field", "owner/name or a GitHub link", s.pick.field, ui.FieldSpec { h: .Fixed(52.0), style: st }) { move change => Msg.Find { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, .Look)
+        }
+        let bg = if ready { ink() } else { edge() }
+        let (hover_bg, pressed_bg) = ui.kit.kit_button_fill_states(bg, ground())
+        let go = v.style(ui.Style { bg: .Some(bg), hover_bg, pressed_bg, color: .Some(if ready { ground() } else { soft() }), radius: 8.0, pad: ui.Insets.xy(20.0, 14.0), font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center), focus_for: v.scope_id().child("go"), transition: .Curve(ui.motion.SWIFT.enter) })
+        v.button_box("go", "Watch", .Hug, .Fixed(52.0), go, .Look)
+    }
+}
+
+priv fn pill(mut v: ui.View<Msg>, key: str, text: str, tone: ui.kit.BadgeTone) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { fade_enter: true, blocks_input: false }) }) { mut v => ui.kit.badge(mut v, "b", text, tone, THEME) }
+}
+
+/// One repository. `color` is the color of its line.
+priv fn pick_row(mut v: ui.View<Msg>, name: str, when: str, sub: str, need: u64, changed: u64, color: ui.Color, w: f32, drop: bool) {
+    v.stack("repo-$name", ui.Box { w: .Fixed(w), h: .Fixed(PICK_ROW), style: v.style(ui.Style { fade_enter: true, fade_exit: true }) }) { mut v =>
+        v.stack("when", spot(18.0, 27.0)) { mut v => label(mut v, "t", when, words(soft(), 11.5, ui.FACE_REGULAR)) }
+        v.canvas_static("node", ui.Size { w: 112.0, h: PICK_ROW }) { mut c =>
+            let y = PICK_ROW / 2.0
+            circle(mut c, PICK_TRUNK, y, 5.5, ui.canvas.StrokeStyle { ink: ground(), width: 11.0 })
+            circle(mut c, PICK_TRUNK, y, 11.0, ui.canvas.StrokeStyle { ink: color, width: 2.0 })
+            circle(mut c, PICK_TRUNK, y, 2.0, ui.canvas.StrokeStyle { ink: color, width: 4.0 })
+            c.line(ui.canvas.Pt.new(PICK_TRUNK + 12.0, y), ui.canvas.Pt.new(100.0, y), ui.canvas.StrokeStyle { ink: color.with_alpha(0.7), width: 2.0 })
+        }
+        let room = w - 98.0 - 76.0
+        v.stack("press", spot(98.0, 4.0)) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(room), h: .Fixed(PICK_ROW - 8.0) }) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(paper()), radius: 8.0, pad: ui.Insets { left: 14.0, top: 11.0, right: 14.0, bottom: 30.0 }, focus_for: v.scope_id().child("go"), ..words(ink(), 14.0, ui.FACE_SEMIBOLD) })
+                v.button_box("go", name, .Fill, .Fill, st, .Watch { name: name.clone() })
+                v.col("sub", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 34.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v => label(mut v, "t", sub, words(soft(), 12.5, ui.FACE_REGULAR)) }
+                v.row("marks", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                    v.spacer("s", .Fill, .Fixed(1.0))
+                    if need > 0 { pill(mut v, "need", if need == 1 { "1 needs you" } else { "$need need you" }, .Warn) }
+                    // GitHub sends 40 pull requests at most.
+                    if changed > 0 { pill(mut v, "new", if changed >= FIRST_PULLS { "$FIRST_PULLS+ new" } else { "$changed new" }, .Link) }
+                }
+            }
+        }
+        if drop { v.stack("drop", spot(w - 62.0, 18.0)) { mut v => sign_button(mut v, "x", "Remove $name from the list", true, .Drop { name: name.clone() }) } }
+    }
+}
+
+priv fn pick_list(mut v: ui.View<Msg>, s: State, w: f32) {
+    let hits = s.pick.hits()
+    let filter = s.pick.field.value.trim() != "" && s.pick.error == ""
+    for i in hits {
+        let one = s.pick.list[i].clone()
+        let (open, need, changed) = s.pick.marks(one)
+        pick_row(mut v, one.name, flow.ago(s.pick.now_s / 60, one.seen_s / 60), if one.waits && open == 0 { "Not loaded yet" } else { open_words(open) }, need, changed, rgb(BRANCHES[one.color % 8]), w, true)
+    }
+    if !filter { pick_row(mut v, SAMPLE, "", "Sample project. No GitHub login necessary.", 0, 0, theme().subtle, w, false) }
+}
+
+/// The first screen, below its head.
+priv fn picker(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    let bad = s.pick.error != ""
+    let typed = s.pick.field.value.trim() != ""
+    v.stack("pick", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, fade_enter: true }) }) { mut v =>
+        let tint = if bad { status_ink(.Danger) } else if typed { status_ink(.Info) } else { theme().subtle }
+        v.canvas_static("lines", ui.Size { w: 112.0, h }) { mut c =>
+            c.line(ui.canvas.Pt.new(PICK_TRUNK, PICK_NOW), ui.canvas.Pt.new(PICK_TRUNK, 0.0), ui.canvas.StrokeStyle { ink: rgb(MAIN_LINE).with_alpha(0.4), width: 2.0, dash_period: DASH, dash_duty: 0.5, caps: ui.CAP_DASH })
+            c.line(ui.canvas.Pt.new(PICK_TRUNK, h), ui.canvas.Pt.new(PICK_TRUNK, PICK_NOW), ui.canvas.StrokeStyle { ink: rgb(MAIN_LINE), width: 3.0 })
+            circle(mut c, PICK_TRUNK, 88.0, 3.0, ui.canvas.StrokeStyle { ink: ground(), width: 6.0 })
+            circle(mut c, PICK_TRUNK, 88.0, 6.0, ui.canvas.StrokeStyle { ink: tint, width: 2.0 })
+            c.line(ui.canvas.Pt.new(PICK_TRUNK + 7.0, 88.0), ui.canvas.Pt.new(PICK_LEFT - 1.0, 88.0), ui.canvas.StrokeStyle { ink: tint, width: 2.0 })
+        }
+        v.stack("title", spot(PICK_LEFT, 28.0)) { mut v => label(mut v, "t", "Watch a repository", words(ink(), 14.0, ui.FACE_SEMIBOLD)) }
+        find(mut v, s, w)
+        let hint = if bad { s.pick.error.clone() } else { "Public repositories, and private ones that your GitHub login can read." }
+        v.stack("hint", spot(PICK_LEFT, 122.0)) { mut v => line(mut v, "t", hint, w - PICK_LEFT - 24.0, if bad { status_ink(.Danger) } else { soft() }, 12.5, ui.FACE_REGULAR) }
+        v.stack("now", spot(50.0, PICK_NOW - 0.5)) { mut v => v.rect("line", ui.Box { w: .Fixed(std.num.max(w - 68.0, 10.0)), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(status_ink(.Info).with_alpha(0.45)) }) }) }
+        v.stack("tag", spot(14.0, PICK_NOW - 8.0)) { mut v => label(mut v, "t", "now", words(status_ink(.Info), 11.5, ui.FACE_SEMIBOLD)) }
+        let title = if typed && !bad && s.pick.hits().len() == 0 { if s.pick.wanted() is .Some(_) { "Not watched before. Press Enter to load it." } else { "No watched repository has this name." } }
+            else if s.pick.list.len() == 0 { "Start with the sample" } else { "Watched before" }
+        v.stack("sub", spot(PICK_LEFT, 184.0)) { mut v => label(mut v, "t", title, words(ink(), 13.0, ui.FACE_SEMIBOLD)) }
+        v.col("area", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: PICK_LIST } }) { mut v =>
+            v.scroll("list", ui.Box { w: .Fill, h: .Fixed(std.num.max(h - PICK_LIST, 60.0)) }) { mut v => pick_list(mut v, s, w) }
+        }
+        if s.pick.gone is .Some(old) { toast(mut v, "gone-${s.pick.drops}", "${old.0.name} is not in the list any more.", .Keep, w, h - 68.0) }
+    }
+}
+
+/// A field with this text, and the cursor at its end.
+priv fn field_of(text: str) -> ui.TextField {
+    let f = ui.TextField { value: text.clone() }
+    f.selection = ui.FieldSelection { anchor: text.len(), caret: text.len() }
+    f
+}

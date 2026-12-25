@@ -2,12 +2,24 @@
 namespace gitvis
 
 priv fn head(mut v: ui.View<Msg>, s: State, w: f32) {
-    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
-        label(mut v, "name", s.repo.name, words(ink(), 17.0, ui.FACE_SEMIBOLD))
+    if s.place == .Pick {
+        v.row("home", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+            logo(mut v, 28.0)
+            label(mut v, "name", "GitVis", words(ink(), 17.0, ui.FACE_SEMIBOLD))
+        }
+        return
+    }
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+        v.row("title", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            sign_button(mut v, "back", "Back to all repositories", false, .Home)
+            label(mut v, "name", s.repo.name, words(ink(), 17.0, ui.FACE_SEMIBOLD))
+        }
         let active: u64 = 0
         let wide = w >= WIDE
         for p in s.repo.people { if p.recent { active += 1 } }
         v.row("people", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+            // The faces come with the first load.
+            if s.phase == .First { for i in 0..4u64 { v.rect("f$i", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: v.style(ui.Style { border_w: 2.0, border: .Some(edge()), radius: 13.0 }) }) } }
             let shown_people: u64 = 0
             for i in 0..s.repo.people.len() {
                 // A narrow window has room for five.
@@ -18,7 +30,13 @@ priv fn head(mut v: ui.View<Msg>, s: State, w: f32) {
                 }
             }
         }
-        if wide || active > 5 { label(mut v, "active", if wide { "$active active recently" } else { "+${active - 5}" }, words(soft(), 12.5, ui.FACE_REGULAR)) }
+        if s.phase != .First && (wide || active > 5) { label(mut v, "active", if wide { "$active active recently" } else { "+${active - 5}" }, words(soft(), 12.5, ui.FACE_REGULAR)) }
+        v.spacer("s", .Fill, .Fixed(1.0))
+        if s.phase != .Live && wide {
+            let text = wait_words(s)
+            label(mut v, "wait-$text", text, ui.Style { fade_enter: true, fade_exit: true, ..words(soft(), 12.5, ui.FACE_REGULAR) })
+        }
+        sync_pill(mut v, s)
     }
 }
 
@@ -26,6 +44,10 @@ priv fn needs(mut v: ui.View<Msg>, s: State, w: f32) {
     let list = s.repo.needs()
     v.row("needs", ui.Box { w: .Fill, h: .Fixed(NEEDS_H - 1.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
         label(mut v, "title", "Needs you", words(ink(), 13.5, ui.FACE_SEMIBOLD))
+        if s.phase == .First {
+            v.canvas("wait", ui.Size { w: 200.0, h: 12.0 }) { mut c, _t => bar_of(mut c, 0.0, 6.0, 200.0, 10.0, 0, 1.0) }
+            return
+        }
         if list.len() == 0 {
             label(mut v, "none", "Nothing waits for you.", words(soft(), 13.0, ui.FACE_REGULAR))
             return
@@ -56,13 +78,18 @@ priv fn needs(mut v: ui.View<Msg>, s: State, w: f32) {
 /// `w` is the width of the part of the window for it, and `y` is its top.
 priv fn message(mut v: ui.View<Msg>, s: State, w: f32, y: f32) {
     let .Some(back) = s.back else { return }
+    toast(mut v, "box-${s.decisions}", back.words, .Undo, w, y)
+}
+
+/// A message with a button that takes the last action back. A new `key` is a new message.
+priv fn toast(mut v: ui.View<Msg>, key: str, text: str, move undo: Msg, w: f32, y: f32) {
     let room = std.num.min(w - 40.0, 460.0)
     v.col("message", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (w - room) / 2.0, top: y } }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(edge()), border_w: 1.0, border: .Some(theme().subtle.with_alpha(0.5)), radius: 10.0, pad: ui.Insets { left: 16.0, top: 8.0, right: 8.0, bottom: 8.0 }, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5, fade_enter: true, fade_exit: true, enter_dy: 24.0 })
-        v.row("box-${s.decisions}", ui.Box { w: .Fixed(room), h: .Fixed(44.0), gap: 12.0, align: .Center, style: st }) { mut v =>
-            line(mut v, "words", back.words, room - 100.0, ink(), 13.0, ui.FACE_MEDIUM)
+        v.row(key, ui.Box { w: .Fixed(room), h: .Fixed(44.0), gap: 12.0, align: .Center, style: st }) { mut v =>
+            line(mut v, "words", text, room - 100.0, ink(), 13.0, ui.FACE_MEDIUM)
             v.spacer("s", .Fill, .Fixed(1.0))
-            button(mut v, "undo", "Undo", .Secondary, .Undo)
+            button(mut v, "undo", "Undo", .Secondary, move undo)
         }
     }
 }
@@ -72,11 +99,18 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let w = v.width()
     let h = v.height()
     let full = panel_w(w)
+    // The motion starts again with each repository.
+    let visit = s.visit.to_f32()
+    let grow = std.num.clamp(1.0 - visit + v.spring("grow", visit, ui.motion.CAMERA), 0.0, 1.0)
     let open = v.spring("panel", if s.open is .Some(_) { 1.0 } else { 0.0 }, ui.motion.GLIDE)
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ground()), clip_children: true }) }) { mut v =>
         v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             head(mut v, s, w)
             ui.kit.divider_h(mut v, "r1", THEME)
+            if s.place == .Pick {
+                picker(mut v, s, w, h - HEAD_H)
+                return
+            }
             needs(mut v, s, w)
             ui.kit.divider_h(mut v, "r2", THEME)
             v.row("body", ui.Box { w: .Fill, h: .Fixed(h - HEAD_H - NEEDS_H) }) { mut v =>
@@ -84,17 +118,22 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 if left > 0.5 {
                     // In a narrow window, the panel moves the timeline away and does not press it.
                     let inner = if w < WIDE { w } else { left }
-                    v.col("left", ui.Box { w: .Fixed(left), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => timeline(mut v, s, inner, h, open) }
+                    v.col("left", ui.Box { w: .Fixed(left), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        if s.phase == .First { loading(mut v, inner, h, grow) }
+                        else { timeline(mut v, s, inner, h, open) }
+                    }
                 }
                 if open > 0.0 && s.last_open is .Some(p) { panel(mut v, s, p, full) }
             }
         }
+        sync_line(mut v, s, w)
         // The message stays over the timeline. In a narrow window, it stays above the buttons of the panel.
         let left = w - full * open
         if left >= 400.0 { message(mut v, s, left, h - 68.0) } else { message(mut v, s, w, h - 124.0) }
     }
     let page = view_h(h) - 60.0
     v.key(.Escape, ui.Mods {}, .Escape)
+    if s.place == .Pick { return }
     v.key(.Down, ui.Mods {}, .Wheel { dy: 60.0 })
     v.key(.Up, ui.Mods {}, .Wheel { dy: -60.0 })
     v.key(.PageDown, ui.Mods {}, .Wheel { dy: page })
@@ -111,8 +150,10 @@ pub fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, live: bool) ->
                 capacity: 4096
             })
             if s.landing is .Some(_) { sh.every("land", std.time.nanos(LAND_NS), .Land) }
+            if s.synced != "" { sh.every("synced-${s.visit}", std.time.seconds(4), .Synced) }
+            if s.ask_focus { sh.every("focus", std.time.millis(30), .Focus) }
             // The canvas cannot move dashes, so each step is a new draw.
-            if live && s.waits.len() > 0 { sh.every("march", std.time.millis(33), .March) }
+            if live && s.place == .Watch && s.waits.len() > 0 { sh.every("march", std.time.millis(33), .March) }
             if live { sh.every("tick", std.time.seconds(5), .Tick) }
         },
         { _id, s, mut v => draw(s, mut v) },

@@ -1,0 +1,66 @@
+/// What GitVis keeps on this computer: the list of watched repositories, and the last answer of GitHub for each one.
+/// Nothing here is necessary. If a file is missing or cannot be read, GitVis asks GitHub again.
+namespace gitvis
+
+/// A repository in the list of the first screen.
+@derive(std.Json) pub struct Watched {
+    pub name: str
+    /// The place of its color in `BRANCHES`.
+    pub color: u64 = 0
+    /// The time of the last visit, in seconds.
+    pub seen_s: i64 = 0
+    /// The open pull requests at the last visit.
+    pub open: u64 = 0
+    /// The user asked for it, but no answer came yet.
+    pub waits: bool = false
+}
+
+/// The folder for the files of GitVis, or nothing if there is no home.
+pub fn store_dir() -> Option<str> needs { std.sys.Env } {
+    let set = std.os.env("XDG_STATE_HOME") catch { std.NotFound { .. } => "" }
+    if set.starts_with("/") { return .Some("$set/gitvis") }
+    let home = std.os.env("HOME") catch { std.NotFound { .. } => "" }
+    if home == "" { .None } else { .Some("$home/.local/state/gitvis") }
+}
+
+/// An owner cannot have `_` in its name, so two repositories never have the same file.
+priv fn answer_path(dir: str, repo: str) -> str { "$dir/${std.text.ascii_lower_str(repo).replace("/", "__")}.json" }
+
+priv fn read_list(dir: str) -> Vec<Watched> needs { std.sys.Fs } {
+    list_from(std.sys.Fs.read_text("$dir/watched.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+}
+
+/// The list in the text of its file. A name that is not correct must not go to `gh`.
+priv fn list_from(text: str) -> Vec<Watched> {
+    let all = std.json.decode<Vec<Watched>>(text) catch { std.json.Bad { .. } => [] }
+    all.filter { w => github.is_name(w.name) }
+}
+
+priv fn write_list(dir: str, list: Vec<Watched>) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/watched.json", std.json.encode(list))?
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("gitvis: cannot write the list in $dir") }
+}
+
+/// The repository as it was at the last visit.
+priv fn read_answer(dir: str, repo: str, now_s: i64) -> Option<flow.Repo> needs { std.sys.Fs } {
+    try {
+        let load = github.read(std.sys.Fs.read(answer_path(dir, repo))?.view_of())?
+        let out = flow.live(repo)
+        out.take(load, now_s)
+        .Some(move out)
+    } catch { std.sys.IoError { .. } => .None
+        github.Error.Failed(_) | github.Error.NotFound => .None }
+}
+
+priv fn write_answer(dir: str, repo: str, answer: Vec<u8>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(answer_path(dir, repo), answer)?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn drop_answer(dir: str, repo: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(answer_path(dir, repo))? } catch { std.sys.IoError { .. } => {} }
+}

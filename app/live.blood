@@ -1,111 +1,265 @@
-/// A real repository in the window. A worker talks to GitHub, so the window never waits.
+/// The connection to GitHub. Workers talk to GitHub, so the window never waits.
 namespace gitvis
 
 /// The time between two loads.
 priv const PAUSE_NS: u64 = 15_000_000_000
-/// The first load is large. The next ones need only what changed in the last seconds.
+/// The first load is large and takes some seconds. The next ones need only what changed in the last seconds.
 priv const FIRST_PULLS: u64 = 40
 priv const NEXT_PULLS: u64 = 12
+/// A very small load comes back in about one second, so a new repository shows something soon.
+priv const QUICK_PULLS: u64 = 5
+/// After this number of loads, a large one makes the copy on this computer new.
+priv const FULL_EACH: u64 = 20
+/// The time between two looks at all repositories of the list.
+priv const PEEK_NS: u64 = 60_000_000_000
+/// One request asks for this number of repositories at most.
+priv const MOST_PEEKS: u64 = 12
 
-@derive(Copy, Eq) pub enum Job {
-    Files { number: u64 }
-    Browse { number: u64 }
+/// `visit` is the number of the visit that needs the answer. An answer for an older visit does not count.
+@derive(Eq) pub enum Job {
+    Load { visit: u64, repo: str, pulls: u64 }
+    Files { visit: u64, repo: str, number: u64 }
+    Browse { visit: u64, repo: str, number: u64 }
+    Peek { repos: Vec<str> }
 }
 
 pub enum Answer {
-    Loaded { load: flow.Load }
-    Files { number: u64, files: Vec<flow.File> }
-    Failed { why: str }
+    Loaded { visit: u64, pulls: u64, load: flow.Load }
+    Files { visit: u64, number: u64, files: Vec<flow.File> }
+    /// `gone` means that GitHub does not show this repository.
+    Failed { visit: u64, repo: str, pulls: u64, why: str, gone: bool }
+    Peeked { list: Vec<github.Peek> }
 }
 
-/// Loads again and again until the channel closes. The jobs of the window come first.
-priv fn work(repo: str, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) needs { std.sys.Process, std.sys.Clock } {
-    let good: u64 = 0
-    let next: u64 = 0
+priv fn failed(visit: u64, repo: str, pulls: u64, e: github.Error) -> Answer { .Failed { visit, repo: repo.clone(), pulls, why: e.words(), gone: e is .NotFound } }
+
+priv fn do_job(move job: Job, dir: Option<str>) -> Option<Answer> needs { std.sys.Process, std.sys.Fs } {
+    match move job {
+        .Load { visit, repo, pulls } => {
+            try {
+                let raw = github.fetch(repo, pulls, pulls)?
+                let load = github.read(raw.view_of())?
+                // Only a large answer is a good copy for the next visit.
+                if pulls == FIRST_PULLS && dir is .Some(d) { write_answer(d, repo, raw) }
+                .Some(.Loaded { visit, pulls, load: move load })
+            } catch { e => .Some(failed(visit, repo, pulls, e)) }
+        }
+        .Files { visit, repo, number } => {
+            try { .Some(.Files { visit, number, files: github.files(repo, number)? }) } catch { e => .Some(failed(visit, repo, 0, e)) }
+        }
+        .Browse { visit, repo, number } => {
+            try {
+                github.browse(repo, number)?
+                .None
+            } catch { e => .Some(failed(visit, repo, 0, e)) }
+        }
+        .Peek { repos } => {
+            // The list is useful without the news, so a failure shows nothing.
+            try { .Some(.Peeked { list: github.peek(repos)? }) } catch { github.Error.Failed(_) | github.Error.NotFound => .None }
+        }
+    }
+}
+
+/// Does jobs until the channel closes.
+priv fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, dir: Option<str>) needs { std.sys.Process, std.sys.Fs } {
     loop {
-        let now = std.sys.Clock.now()
-        if now >= next {
-            // After a long pause, the small load can miss something.
-            let full = good == 0 || now - good > PAUSE_NS * 8
-            let count = if full { FIRST_PULLS } else { NEXT_PULLS }
-            let got = try github.load(repo, count, count)
-            match move got {
-                .Ok(load) => {
-                    good = std.sys.Clock.now()
-                    let _ = answers.send(.Loaded { load: move load })
-                }
-                .Err(e) => { let _ = answers.send(.Failed { why: e.words() }) }
-            }
-            next = std.sys.Clock.now() + PAUSE_NS
-        }
-        let now = std.sys.Clock.now()
-        let job = jobs.recv_timeout(if next > now { next - now } else { 1 })
-        match move job {
-            .Ok(.Files { number }) => {
-                let got = try github.files(repo, number)
-                match move got {
-                    .Ok(files) => { let _ = answers.send(.Files { number, files: move files }) }
-                    .Err(e) => { let _ = answers.send(.Failed { why: e.words() }) }
-                }
-            }
-            .Ok(.Browse { number }) => {
-                let shown = try github.browse(repo, number)
-                if shown is .Err(e) { let _ = answers.send(.Failed { why: e.words() }) }
-            }
-            .Err(_) => { if jobs.is_closed() { return } }
-        }
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if do_job(move job, dir) is .Some(a) { let _ = answers.send(move a) }
     }
 }
 
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-/// Takes an answer of the worker into the state.
+/// Shows a complete repository in place of the one that is here. Files that are here stay.
+fn State.put(mut s: State, move repo: flow.Repo) {
+    let open: Option<u64> = if s.open is .Some(p) { .Some(s.repo.pulls[p].number) } else { .None }
+    for p in s.repo.pulls {
+        if p.files.len() > 0 && repo.find(p.number) is .Some(i) { repo.pulls[i].files = p.files.clone() }
+    }
+    s.repo = move repo
+    s.open = if open is .Some(n) { s.repo.find(n) } else { .None }
+    s.last_open = s.open
+    s.landing = .None
+    s.fall = .None
+    s.shown = s.repo.events.len()
+    s.fresh = s.shown
+    s.arrange(false)
+    s.glide = false
+}
+
+/// Takes an answer of a worker into the state.
 fn State.hear(mut s: State, move a: Answer, now_s: i64) {
     match move a {
-        .Loaded { load } => {
-            let first = s.repo.events.len() == 0
-            let before = s.repo.needs()
-            let old = s.repo.events.len()
-            s.repo.take(load, now_s)
+        .Loaded { visit, pulls, load } => {
+            if visit != s.visit || s.place != .Watch { return }
             s.notice = ""
-            if first {
-                s.shown = s.repo.events.len()
-                s.fresh = s.shown
-                s.list += 1
-                s.arrange(false)
-                s.glide = false
+            // The quick load can come after the large one.
+            if s.phase != .First && pulls == QUICK_PULLS { return }
+            if s.phase == .Live {
+                s.news(load, now_s)
+                s.seen(now_s)
                 return
             }
-            // One load can have many events. More than two sounds together are noise.
-            for i in old..std.num.min(s.repo.events.len(), old + 2) { s.cues.push(event_cue(s.repo.events[i])) }
-            for n in s.repo.needs() { if !before.contains(n) { s.cues = [.NeedsYou] } }
-            s.arrange(s.scroll == 0.0)
-            if s.open is .Some(p) { s.ask_files(p) }
+            // The large load has older events too, so it starts from an empty repository.
+            let had = s.repo.needs().len()
+            let old = s.phase
+            // The user can write another name, such as an old one. The list keeps the name that GitHub gives.
+            if load.name != s.repo.name { s.pick.refuse(s.repo.name) }
+            let repo = flow.live(s.repo.name)
+            repo.take(load, now_s)
+            s.put(move repo)
+            s.phase = if pulls == QUICK_PULLS { .Some } else { .Live }
+            if s.phase == .Live { s.synced = s.sync_result(old == .Saved) }
+            if old == .First { s.list += 1 }
+            s.seen(now_s)
+            if s.phase == .Live {
+                // Only something new since the last visit asks for attention.
+                if old == .Saved && s.repo.needs().len() > had { s.cues.push(.NeedsYou) }
+            }
         }
-        .Files { number, files } => {
+        .Files { visit, number, files } => {
+            if visit != s.visit { return }
             if s.repo.find(number) is .Some(i) { s.repo.pulls[i].files = move files }
         }
-        .Failed { why } => s.notice = why
+        .Failed { visit, repo, pulls, why, gone } => {
+            if gone && pulls > 0 { s.pick.refuse(repo) }
+            if visit != s.visit || s.place != .Watch { return }
+            // Nothing shows yet, so the user goes back to the name. The large load decides, because the quick one is only a help.
+            if s.phase == .First && (gone || pulls == FIRST_PULLS) {
+                let name = s.repo.name.clone()
+                s.home()
+                s.pick.field = field_of(name)
+                s.pick.error = why
+                s.cues = [.Refused]
+                return
+            }
+            if pulls != QUICK_PULLS { s.notice = why }
+        }
+        .Peeked { list } => s.pick.hear(list)
     }
 }
 
-/// Orders the files of a pull request if they are not here.
-fn State.ask_files(mut s: State, pull: u64) {
-    if s.repo.live && s.repo.pulls[pull].files.len() == 0 { s.jobs.push(.Files { number: s.repo.pulls[pull].number }) }
+/// What the user must know after the first complete load. Call it before `seen`, because that is the end of the last visit.
+priv fn State.sync_result(s: State, again: bool) -> str {
+    let count: u64 = 0
+    if again && s.pick.last_seen(s.repo.name) is .Some(last_s) {
+        for e in s.repo.events { if e.at > last_s / 60 { count += 1 } }
+    }
+    if count == 0 { "Up to date" } else { "$count new since your last visit" }
 }
 
-/// The window of a real repository.
-priv fn run_live(repo: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// Adds the news of a small load. The events that are here stay.
+priv fn State.news(mut s: State, load: flow.Load, now_s: i64) {
+    let before = s.repo.needs()
+    let old = s.repo.events.len()
+    s.repo.take(load, now_s)
+    // One load can have many events. More than two sounds together are noise.
+    for i in old..std.num.min(s.repo.events.len(), old + 2) { s.cues.push(event_cue(s.repo.events[i])) }
+    for n in s.repo.needs() { if !before.contains(n) { s.cues = [.NeedsYou] } }
+    s.arrange(s.scroll == 0.0)
+    if s.open is .Some(p) { s.ask_files(p) }
+}
+
+/// The user sees this repository now.
+priv fn State.seen(mut s: State, now_s: i64) { s.pick.saw(s.repo.name, now_s, s.repo.open, s.repo.needs().len()) }
+
+/// Orders the files of a pull request if they are not here.
+fn State.ask_files(mut s: State, pull: u64) {
+    if s.repo.live && s.repo.pulls[pull].files.len() == 0 { s.jobs.push(.Files { visit: s.visit, repo: s.repo.name.clone(), number: s.repo.pulls[pull].number }) }
+}
+
+/// Decides when to ask GitHub.
+@derive(Copy) priv struct Desk {
+    /// The visit that has its first load.
+    visit: u64 = 0
+    /// A load runs now.
+    busy: bool = false
+    next: u64 = 0
+    /// The time of the last good load.
+    good: u64 = 0
+    count: u64 = 0
+    peek: u64 = 0
+}
+
+/// Gives the workers their next jobs, and reads or writes the files.
+priv fn Desk.serve(mut d: Desk, mut s: State, dir: Option<str>, now: u64, now_s: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    s.pick.now_s = now_s
+    if s.pick.dirty && dir is .Some(at) {
+        s.pick.dirty = false
+        write_list(at, s.pick.list)
+    }
+    if dir is .Some(at) { for name in std.mem.take(mut s.pick.trash) { drop_answer(at, name) } }
+    if s.place == .Pick {
+        if now >= d.peek && s.pick.list.len() > 0 {
+            d.peek = now + PEEK_NS
+            let repos: Vec<str> = []
+            for w in s.pick.list { if repos.len() < MOST_PEEKS { repos.push(w.name.clone()) } }
+            s.jobs.push(.Peek { repos })
+        }
+        return
+    }
+    if !s.repo.live { return }
+    // The news in the list are old after a visit.
+    d.peek = 0
+    let repo = s.repo.name.clone()
+    if d.visit != s.visit {
+        d.visit = s.visit
+        s.pick.ask(repo, now_s)
+        if s.phase == .First && dir is .Some(at) && read_answer(at, repo, now_s) is .Some(old) {
+            s.put(move old)
+            s.phase = .Saved
+        }
+        if s.phase == .First { s.jobs.push(.Load { visit: s.visit, repo: repo.clone(), pulls: QUICK_PULLS }) }
+        s.jobs.push(.Load { visit: s.visit, repo, pulls: FIRST_PULLS })
+        d.busy = true
+        d.good = 0
+        d.count = 0
+        return
+    }
+    if d.busy || now < d.next { return }
+    // After a long pause, the small load can miss something.
+    d.count += 1
+    let full = s.phase != .Live || now - d.good > PAUSE_NS * 8 || d.count % FULL_EACH == 0
+    s.jobs.push(.Load { visit: s.visit, repo, pulls: if full { FIRST_PULLS } else { NEXT_PULLS } })
+    d.busy = true
+}
+
+/// Sees when a load ends.
+priv fn Desk.note(mut d: Desk, a: Answer, now: u64) {
+    let (visit, pulls, good): (u64, u64, bool) = match a {
+        .Loaded { visit, pulls, .. } => (visit, pulls, true)
+        .Failed { visit, pulls, .. } => (visit, pulls, false)
+        _ => return
+    }
+    // The quick load is only a help, and 0 is not a load.
+    if visit != d.visit || pulls == QUICK_PULLS || pulls == 0 { return }
+    d.busy = false
+    d.next = now + PAUSE_NS
+    if good { d.good = now }
+}
+
+/// The window, until the user closes it.
+priv fn run(move s: State) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let dir = store_dir()
+    if dir is .Some(d) { s.pick.list = read_list(d) }
     let jobs = std.sync.Channel.unbounded<Job>()
     let answers = std.sync.Channel.unbounded<Answer>()
+    let files = dir.clone()
     let out: u8 = 0
     scope {
-        let worker = fork { work(repo, jobs, answers) }
+        // The loads of the last repository can still run when the user opens the next one.
+        let a = fork { work(jobs, answers, files) }
+        let b = fork { work(jobs, answers, files) }
+        let extra = fork { work(jobs, answers, files) }
+        let c = fork { work(jobs, answers, files) }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        let s = live_state(repo)
-        // The worker cannot wake the window, so the window looks for answers four times a second.
+        let desk = Desk {}
+        // A worker cannot wake the window, so the window looks for answers four times a second.
         r.set_idle_wait_ms(250)
-        while turn(mut r, mut s, true) {
+        loop {
+            desk.serve(mut s, dir, std.sys.Clock.now(), unix_now())
+            for j in std.mem.replace(mut s.jobs, []) { let _ = jobs.send(j.clone()) }
+            if !turn(mut r, mut s, true) { break }
             if r.has_open_error(ui.app.MAIN) {
                 std.sys.Stdio.eprintln("gitvis: cannot open a window")
                 out = 2
@@ -115,17 +269,26 @@ priv fn run_live(repo: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.
                 let got = answers.try_recv()
                 match move got {
                     .Ok(a) => {
+                        desk.note(a, std.sys.Clock.now())
                         s.hear(move a, unix_now())
                         r.invalidate_all()
                     }
                     .Err(_) => break
                 }
             }
-            for j in std.mem.replace(mut s.jobs, []) { let _ = jobs.send(j) }
         }
         r.close()
+        // The time of the last visit goes on while the user looks.
+        if dir is .Some(d) {
+            s.pick.forget()
+            for name in s.pick.trash { drop_answer(d, name) }
+            if s.pick.list.len() > 0 || s.pick.dirty { write_list(d, s.pick.list) }
+        }
         std.sync.Channel.close(jobs)
-        worker.join_ok()
+        a.join_ok()
+        b.join_ok()
+        extra.join_ok()
+        c.join_ok()
     }
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move answers)

@@ -1,0 +1,130 @@
+/// The timeline before the first events are here: the branch lines grow, and gray rows show where the content comes.
+namespace gitvis
+
+/// A branch of the drawing: its place, its top and its foot below "now", and its color.
+@derive(Copy) priv struct Ghost { x: f32, top: f32, foot: f32, color: u64 }
+
+priv const GHOSTS: [Ghost; 4] = [
+    Ghost { x: 44.0, top: 126.0, foot: 406.0, color: 1 }
+    Ghost { x: 72.0, top: 56.0, foot: 346.0, color: 2 }
+    Ghost { x: 100.0, top: 186.0, foot: 496.0, color: 3 }
+    Ghost { x: 128.0, top: 86.0, foot: 266.0, color: 0 }
+]
+/// The width of the two lines of each gray row. A card has three.
+priv const GRAY: [(f32, f32, bool); 8] = [(300.0, 190.0, false), (330.0, 560.0, true), (250.0, 150.0, false), (340.0, 210.0, false), (270.0, 480.0, true), (290.0, 170.0, false), (310.0, 430.0, true), (260.0, 200.0, false)]
+priv const GHOST_LEFT: f32 = 208.0
+/// The place of "now" in the drawing.
+priv const GHOST_NOW: f32 = 64.0
+
+/// A gray bar that breathes. The canvas moves it, so the window does not draw again.
+priv fn bar_of(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, thick: f32, i: u64, shown: f32) {
+    if shown <= 0.0 { return }
+    let half = thick / 2.0
+    let st = ui.canvas.StrokeStyle { ink: ui.Color.over_srgb(ground(), theme().subtle, 0.24).with_alpha(shown), width: thick, caps: ui.CAP_ROUND, drift: .Breathe { period_ns: 1_700_000_000 + (i % 4) * 130_000_000, low: 0.45 } }
+    c.line(ui.canvas.Pt.new(x + half, y), ui.canvas.Pt.new(x + std.num.max(w, thick + 1.0) - half, y), st)
+}
+
+/// The gray rows from the height `top` down. They come one after the other while `grow` goes from 0 to 1.
+priv fn gray_rows(mut v: ui.View<Msg>, left: f32, top: f32, w: f32, h: f32, grow: f32) {
+    let room = w - left - 24.0
+    let y = top
+    for i in 0..GRAY.len() {
+        if y > h || room < 80.0 { return }
+        let (a, b, card) = GRAY[i]
+        let shown = part(grow, 0.12 + i.to_f32() * 0.07, 0.4 + i.to_f32() * 0.07)
+        let tall: f32 = if card { 114.0 } else { 40.0 }
+        v.stack("gray-$i", spot(if card { left - 6.0 } else { left }, y + 8.0 * (1.0 - shown))) { mut v =>
+            let wide = if card { room + 6.0 } else { room }
+            if card { v.rect("card", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(paper().with_alpha(shown)), border_w: 1.0, border: .Some(edge().with_alpha(shown)), radius: 8.0 }) }) }
+            v.canvas("bars", ui.Size { w: wide, h: tall }) { mut c, _t =>
+                let x: f32 = if card { 16.0 } else { 0.0 }
+                let most = wide - 2.0 * x
+                bar_of(mut c, x, if card { 26.0 } else { 6.0 }, std.num.min(a, most), 11.0, i, shown)
+                bar_of(mut c, x, if card { 52.0 } else { 25.0 }, std.num.min(b, most), 8.0, i, shown * 0.75)
+                if card { bar_of(mut c, x, 78.0, 120.0, 8.0, i, shown * 0.75) }
+            }
+        }
+        y += if card { 134.0 } else { 50.0 }
+    }
+}
+
+/// The complete drawing, in place of the timeline. `grow` goes from 0 to 1 after the user opens a repository.
+priv fn loading(mut v: ui.View<Msg>, w: f32, h: f32, grow: f32) {
+    v.col("loading", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v => label(mut v, "title", "Timeline", words(ink(), 13.5, ui.FACE_SEMIBOLD)) }
+        let room = view_h(h)
+        v.stack("area", ui.Box { w: .Fill, h: .Fixed(room), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.stack("now", spot(TIME_W - 2.0, GHOST_NOW - 0.5)) { mut v => v.rect("line", ui.Box { w: .Fixed(std.num.max(w - TIME_W - 18.0, 10.0)), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(status_ink(.Info).with_alpha(0.45)) }) }) }
+            v.stack("tag", spot(14.0, GHOST_NOW - 8.0)) { mut v => label(mut v, "t", "now", words(status_ink(.Info), 11.5, ui.FACE_SEMIBOLD)) }
+            v.stack("lines", spot(TIME_W, 0.0)) { mut v =>
+                v.canvas("grow", ui.Size { w: 150.0, h: room }) { mut c, _t =>
+                    let foot = ui.canvas.Pt.new(16.0, room)
+                    let top = ui.canvas.Pt.new(16.0, GHOST_NOW)
+                    c.line(foot, top, ui.canvas.StrokeStyle { ink: rgb(MAIN_LINE), width: 3.0 }.sliced(0.0, part(grow, 0.0, 0.5)))
+                    if grow > 0.5 { light(mut c, foot, top, status_ink(.Info), 3.0, 0) }
+                    for i in 0..GHOSTS.len() {
+                        let g = GHOSTS[i]
+                        let from = 0.2 + i.to_f32() * 0.12
+                        let color = rgb(BRANCHES[g.color])
+                        let y = GHOST_NOW + g.foot
+                        let st = ui.canvas.StrokeStyle { ink: ui.Color.over_srgb(ground(), color, 0.6), width: 2.0 }
+                        elbow(mut c, ui.canvas.Pt.new(16.0, y + 24.0), ui.canvas.Pt.new(g.x, GHOST_NOW + g.top), y + 12.0, st, March {}, part(grow, from, from + 0.4))
+                        if grow > from + 0.4 { light(mut c, ui.canvas.Pt.new(g.x, y), ui.canvas.Pt.new(g.x, GHOST_NOW + g.top), ui.Color.over_srgb(color, ink(), 0.8), 2.0, i + 1) }
+                    }
+                }
+            }
+            gray_rows(mut v, GHOST_LEFT, GHOST_NOW + 22.0, w, room, grow)
+        }
+    }
+}
+
+/// A light that runs up a line, as on the real branches.
+priv fn light(mut c: ui.canvas.Ctx, from: ui.canvas.Pt, to: ui.canvas.Pt, ink: ui.Color, width: f32, i: u64) {
+    let len = from.y - to.y
+    if len < LIGHT_LEN { return }
+    let speed = LIGHT_SPEED * (1.2 + (i % 5).to_f32() * 0.08)
+    c.line(from, to, ui.canvas.StrokeStyle { ink, width, s0: 0.0, s1: LIGHT_LEN / len, tail_feather_px: LIGHT_LEN * 0.8, drift: .Slide { period_ns: ((len + LIGHT_LEN) / speed * 1000.0).to_u64() * 1_000_000 } })
+}
+
+/// What the window waits for.
+priv fn wait_words(s: State) -> str {
+    match s.phase {
+        .First => if s.slow { "GitHub is slow. Still loading" } else { "Asking GitHub for the newest work" }
+        .Some => "The newest ${s.repo.pulls.len()} are here"
+        .Saved => if s.slow { "GitHub is slow. Still loading" } else { "From your last visit" }
+        .Live => ""
+    }
+}
+
+/// The pill at the right of the head. It turns while data comes, and then it shows the result.
+priv fn sync_pill(mut v: ui.View<Msg>, s: State) {
+    let failed = s.phase != .Live && s.notice != ""
+    let busy = s.phase != .Live && !failed
+    if !busy && !failed && s.synced == "" { return }
+    let (key, text, tone): (str, str, ui.Color) = if failed { ("failed", "Sync failed. Trying again", status_ink(.Warn)) } else if busy { ("busy", "Syncing", status_ink(.Info)) } else { ("done", s.synced.clone(), status_ink(.Ok)) }
+    let st = v.style(ui.Style { bg: .Some(tone.with_alpha(0.16)), border_w: 1.0, border: .Some(tone.with_alpha(0.45)), radius: 15.0, fade_enter: true })
+    v.row("sync-$key", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        if busy { ui.kit.spinner(mut v, "turn", 14.0, tone) }
+        else if !failed {
+            v.canvas_static("check", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                let pen = ui.canvas.StrokeStyle { ink: tone, width: 2.0, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(2.0, 7.5), ui.canvas.Pt.new(5.5, 11.0), pen)
+                c.line(ui.canvas.Pt.new(5.5, 11.0), ui.canvas.Pt.new(12.0, 3.5), pen)
+            }
+        }
+        label(mut v, "t", text, words(tone, 13.0, ui.FACE_SEMIBOLD))
+    }
+}
+
+/// A light that runs along the lower edge of the head while data comes.
+priv fn sync_line(mut v: ui.View<Msg>, s: State, w: f32) {
+    if s.place != .Watch || s.phase == .Live || s.notice != "" { return }
+    v.stack("sync-line", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: HEAD_H - 3.0 }, style: v.style(ui.Style { blocks_input: false, fade_enter: true, fade_exit: true }) }) { mut v =>
+        v.canvas("light", ui.Size { w, h: 4.0 }) { mut c, _t =>
+            let (from, to) = (ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(w, 2.0))
+            let ink = status_ink(.Info)
+            c.line(from, to, ui.canvas.StrokeStyle { ink: ink.with_alpha(0.25), width: 2.0 })
+            c.line(from, to, ui.canvas.StrokeStyle { ink, width: 3.0, s0: 0.0, s1: 0.3, tail_feather_px: w * 0.24, drift: .Slide { period_ns: 1_500_000_000 } })
+        }
+    }
+}

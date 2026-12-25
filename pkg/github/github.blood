@@ -9,9 +9,16 @@ pub const MOST_LINES: u64 = 150
 pub enum Error {
     /// The words are for the user.
     Failed(str)
+    /// GitHub does not show a repository with this name to this login.
+    NotFound
 }
 
-pub fn Error.words(e: Error) -> str { match e { .Failed(w) => w.clone() } }
+pub fn Error.words(e: Error) -> str {
+    match e {
+        .Failed(w) => w.clone()
+        .NotFound => "GitHub shows no repository with this name. Check the name, or if your login can read it."
+    }
+}
 
 priv const QUERY: str = """
 query($$owner:String!,$$name:String!,$$pulls:Int!,$$commits:Int!){
@@ -49,15 +56,32 @@ pub fn is_name(s: str) -> bool {
     true
 }
 
-priv fn gh(move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+/// The name in a text such as `owner/name`, a link to GitHub, or an address for `git clone`.
+pub fn name_in(text: str) -> Option<str> {
+    let rest = text.trim().clone()
+    for start in ["https://", "http://", "ssh://", "git@", "www.", "github.com/", "github.com:"] {
+        if rest.starts_with(start) { rest = rest[start.len()..rest.len()].clone() }
+    }
+    let parts = rest.split("/")
+    if parts.len() < 2 { return .None }
+    // A link can go to a page inside of the repository.
+    let last = parts[1].split("?")[0].split("#")[0].clone()
+    if last.ends_with(".git") { last = last[0..last.len() - 4].clone() }
+    let name = "${parts[0]}/$last"
+    if is_name(name) { .Some(name) } else { .None }
+}
+
+/// With `partial`, an answer that has only some of the data is good too.
+priv fn gh(move args: Vec<str>, partial: bool) -> Vec<u8> needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command("gh")
     cmd.args = move args
     cmd.timeout_ns = 30 * SECOND
     try {
         let got = std.sys.run_bytes(cmd, 0)?
         let std.sys.BytesOutput { status, stdout, stderr, .. } = move got
-        if status != .Code(0) {
+        if status != .Code(0) && !(partial && stdout.len() > 0) {
             let why = std.bytes.to_str(stderr.view_of()) ?? ""
+            if why.contains("Could not resolve to a Repository") { fail .NotFound }
             fail .Failed(if why.contains("auth login") { "Log in first: gh auth login" } else { "GitHub gave no answer: ${why.trim()}" })
         }
         move stdout
@@ -67,16 +91,47 @@ priv fn gh(move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { Err
     }
 }
 
-/// Loads the newest `pulls` pull requests and `commits` commits of main.
-pub fn load(repo: str, pulls: u64, commits: u64) -> flow.Load needs { std.sys.Process } fails { Error } {
+/// The answer of GitHub with the newest `pulls` pull requests and `commits` commits of main. `read` makes a load from it.
+pub fn fetch(repo: str, pulls: u64, commits: u64) -> Vec<u8> needs { std.sys.Process } fails { Error } {
     let parts = repo.split("/")
-    let out = gh(["api", "graphql", "-f", "query=$QUERY", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-F", "pulls=$pulls", "-F", "commits=$commits"])?
-    parse(out.view_of()) catch { std.json.Bad { .. } => fail .Failed("GitHub gave an answer that GitVis cannot read.") }
+    gh(["api", "graphql", "-f", "query=$QUERY", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-F", "pulls=$pulls", "-F", "commits=$commits"], false)?
+}
+
+pub fn read(answer: [u8]) -> flow.Load fails { Error } {
+    parse(answer) catch { std.json.Bad { .. } => fail .Failed("GitHub gave an answer that GitVis cannot read.") }
+}
+
+/// What a repository has now, without its events.
+pub struct Peek {
+    pub name: str
+    pub open: u64
+    /// The pull requests that need the user.
+    pub needs: u64 = 0
+    /// The time of the last change of each of the newest pull requests, in seconds.
+    pub changes: Vec<i64> = []
+}
+
+priv const PEEK: str = """
+nameWithOwner open:pullRequests(states:OPEN){totalCount}
+pullRequests(first:40,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt state isDraft reviewDecision author{login}
+reviewRequests(first:10){nodes{requestedReviewer{... on User{login}}}}}}
+"""
+
+/// Asks for many repositories in one request. A repository that is not there any more does not come back.
+pub fn peek(repos: [str]) -> Vec<Peek> needs { std.sys.Process } fails { Error } {
+    let query = "query{viewer{login}"
+    for i in 0..repos.len() {
+        let parts = repos[i].split("/")
+        query.push(" r$i:repository(owner:\"${parts[0]}\",name:\"${parts[1]}\"){$PEEK}")
+    }
+    query.push("}")
+    let out = gh(["api", "graphql", "-f", "query=$query"], true)?
+    parse_peeks(out.view_of(), repos.len()) catch { std.json.Bad { .. } => fail .Failed("GitHub gave an answer that GitVis cannot read.") }
 }
 
 /// Loads the changed files of a pull request.
 pub fn files(repo: str, number: u64) -> Vec<flow.File> needs { std.sys.Process } fails { Error } {
-    let out = gh(["api", "repos/$repo/pulls/$number/files?per_page=$MOST_FILES"])?
+    let out = gh(["api", "repos/$repo/pulls/$number/files?per_page=$MOST_FILES"], false)?
     parse_files(out.view_of()) catch { std.json.Bad { .. } => fail .Failed("GitHub gave files that GitVis cannot read.") }
 }
 
@@ -106,6 +161,31 @@ priv fn commit_author(c: std.json.Cursor) -> str fails { std.json.Bad } {
 }
 
 priv fn cut(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" } }
+
+pub fn parse_peeks(json: [u8], count: u64) -> Vec<Peek> fails { std.json.Bad } {
+    let out: Vec<Peek> = []
+    let data = std.json.Cursor.new(json).field("data")?
+    let me = login(data, "viewer")?
+    for i in 0..count {
+        let .Some(r) = data.opt_field("r$i")? else { continue }
+        let one = Peek { name: r.field("nameWithOwner")?.as_str()?, open: r.field("open")?.field("totalCount")?.as_u64()? }
+        let pulls = r.field("pullRequests")?.field("nodes")?
+        while pulls.next_elem()? is .Some(p) {
+            one.changes.push(seconds(p.field("updatedAt")?.as_str()?))
+            if p.field("state")?.as_str()? != "OPEN" || p.bool_or("isDraft", false)? { continue }
+            let decision = p.str_or("reviewDecision", "")?
+            let mine = login(p, "author")? == me
+            let asked = false
+            let list = p.field("reviewRequests")?.field("nodes")?
+            while list.next_elem()? is .Some(a) {
+                if a.opt_field("requestedReviewer")? is .Some(who) && who.str_or("login", "")? == me { asked = true }
+            }
+            if if mine { decision == "CHANGES_REQUESTED" } else { asked } { one.needs += 1 }
+        }
+        out.push(move one)
+    }
+    out
+}
 
 pub fn parse(json: [u8]) -> flow.Load fails { std.json.Bad } {
     let data = std.json.Cursor.new(json).field("data")?

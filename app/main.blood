@@ -1,7 +1,7 @@
 namespace gitvis
 
-/// `gitvis` opens the window. `gitvis --busy` starts with the busy sample.
-/// `gitvis OWNER/NAME` shows a repository of GitHub, read-only. It needs the program `gh` with a login.
+/// `gitvis` opens the list of repositories. `gitvis OWNER/NAME` or `gitvis LINK` shows a repository of GitHub, read-only.
+/// It needs the program `gh` with a login. `gitvis --busy` opens the busy sample.
 /// `gitvis --shots DIR` writes pictures of the window without a display.
 /// `gitvis --sounds DIR` writes the sounds as WAV files.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
@@ -9,18 +9,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.F
     if args.len() == 2 && args[0] == "--sounds" { return sounds(args[1]) }
     provide { ui.WindowHost, sound.Speaker, std.tasks.PoolTasks } {
         if args.len() == 2 && args[0] == "--shots" { return shots(args[1]) }
-        if args.len() == 1 && github.is_name(args[0]) { return run_live(args[0]) }
         if args.len() == 3 && args[0] == "--shots" && github.is_name(args[2]) { return live_shots(args[1], args[2]) }
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        let s = new_state(args.len() > 0 && args[0] == "--busy")
-        r.set_idle_wait_ms(2000)
-        while turn(mut r, mut s, true) {
-            if r.has_open_error(ui.app.MAIN) {
-                std.sys.Stdio.eprintln("gitvis: cannot open a window")
-                return 2
-            }
+        let s = home_state()
+        if args.len() == 1 && args[0] == "--busy" { s = new_state(true) }
+        else if args.len() == 1 && github.name_in(args[0]) is .Some(name) { s.enter(name) }
+        else if args.len() > 0 {
+            std.sys.Stdio.eprintln("gitvis: write the owner and the name, for example gitvis omacom/omarchy")
+            return 1
         }
+        return run(move s)
     }
-    0
 }

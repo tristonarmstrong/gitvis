@@ -77,15 +77,15 @@ test "a real repository only shows, and new events wait for the user" {
     let open = flow.News { id: "o", what: .Open, who: "ana", at_s: 120 }
     let pull = flow.LivePull { number: 7, title: "T", branch: "fix", author: "ana", reviewer: "me", file_count: 1, news: [push, open] }
     let load = flow.Load { name: "a/b", main: "trunk", me: "me", pulls: [pull] }
-    s.hear(.Loaded { load: load.clone() }, 600)
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load.clone() }, 600)
     assert s.waiting() == 0 && s.cues.len() == 0 && s.notice == "" && s.repo.needs().len() == 1
     send(mut s, .Accept { pull: 0 })
     assert s.repo.pulls[0].status == .Review && s.back is .None && s.cues == [.Refused]
     send(mut s, .Go { pull: 0 })
-    assert s.jobs == [.Files { number: 7 }]
+    assert s.jobs == [.Files { visit: 0, repo: "a/b", number: 7 }]
     s.scroll = 1.0
     load.pulls[0].news.push(flow.News { id: "q", what: .Push { commits: 1 }, who: "ana", at_s: 540 })
-    s.hear(.Loaded { load: move load }, 610)
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: move load }, 610)
     assert s.waiting() == 1
 }
 

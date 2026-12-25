@@ -60,6 +60,7 @@ GitVis is an early prototype. It only reads from GitHub and changes nothing ther
   </tr>
 </table>
 
+- **Watched before.** The start screen lists your repositories, with what is new since your last visit.
 - **Needs you.** One strip shows what waits for you: a review, a failed check, a change or a merge.
 - **Live.** GitVis asks GitHub for news every 15 seconds. New events wait while you read older ones.
 - **Quiet.** At most 7 branches show at first. One button shows the others. Comments of bots stay out.
@@ -74,7 +75,7 @@ First install the [requirements](#build-from-source).
 git clone https://github.com/tristonarmstrong/gitvis.git
 cd gitvis
 ./install.sh                 # builds and installs to ~/.local, without sudo
-gitvis                       # opens the sample project
+gitvis                       # opens the list, with a sample project
 ```
 
 To see a real repository, log in to GitHub with [`gh`](https://cli.github.com) one time. GitVis uses this login and does not store it.
@@ -84,11 +85,13 @@ gh auth login
 gitvis OWNER/NAME            # a repository that you can read
 ```
 
+You can also type the name, or paste a GitHub link, in the start screen. Press Escape to go back to the list.
+
 | Command | Function |
 |---|---|
-| `gitvis` | Open the sample project, a small invented team |
+| `gitvis` | Open the list of repositories, with the sample `rider-app` at the end |
 | `gitvis --busy` | Open the sample with 12 people and more than 30 branches |
-| `gitvis OWNER/NAME` | Show a GitHub repository, read-only |
+| `gitvis OWNER/NAME` | Show a GitHub repository, read-only. A GitHub link works too |
 | `gitvis --sounds DIR` | Write all sounds as WAV files |
 | `./install.sh --remove` | Remove GitVis |
 
@@ -127,6 +130,7 @@ The first build downloads one file, the GPU library [wgpu-native](https://github
 ## Limits
 
 - GitVis reads only GitHub. It loads the 40 pull requests with the newest activity.
+- GitVis keeps the list and the last answer of GitHub for each repository in `~/.local/state/gitvis`. This includes data of private repositories.
 - Accept, Merge and Send back work only in the sample. For a real repository, a button opens the pull request on GitHub.
 - We ran it only on aarch64 with GNOME on Wayland. x86_64 and X11 are not tested.
 - The theme is dark, and sound is always on.

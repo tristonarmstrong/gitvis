@@ -66,24 +66,46 @@ priv fn shots(dir: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Stdi
     ], ["narrow", "reason", "sent"])
     run_acts(dir, false, [.Click { x: 230.0, y: 98.0 }, .Click { x: 1180.0, y: 792.0 }, .Shot { n: 0 }, .Click { x: 1180.0, y: 792.0 }, .Rest, .Rest, .Shot { n: 1 }, .Click { x: 546.0, y: 774.0 }, .Shot { n: 2 }], ["accepted", "merged", "undone"])
     run_acts(dir, true, [.Size { w: 760, h: 640 }, .Shot { n: 0 }], ["narrow-busy"])
+    home_shots(dir)
     0
+}
+
+/// The first screen and the steps of a load, with invented visits.
+priv fn home_shots(dir: str) needs { ui.WindowHost, sound.Speaker, std.sys.Stdio, std.sys.Clock } {
+    let s = home_state()
+    s.pick.now_s = 1_000_000
+    s.pick.list = [Watched { name: "omacom/omarchy", color: 1, seen_s: 999_700, open: 5339 }, Watched { name: "anomalyco/blood", seen_s: 992_800, open: 475 }, Watched { name: "tristonarmstrong/gitvis", color: 3, seen_s: 900_000 }]
+    s.pick.news = [github.Peek { name: "omacom/omarchy", open: 5341, changes: [999_900, 999_800, 5] }, github.Peek { name: "anomalyco/blood", open: 475, needs: 1, changes: [999_000] }]
+    run_state(dir, s.clone(), [.Shot { n: 0 }, .Click { x: 1196.0, y: 382.0 }, .Shot { n: 1 }, .Click { x: 300.0, y: 148.0 }, .Type { ch: 111 }, .Type { ch: 109 }, .Shot { n: 2 }, .Click { x: 720.0, y: 148.0 }, .Shot { n: 3 }, .Click { x: 28.0, y: 30.0 }, .Shot { n: 4 }], ["home", "home-dropped", "home-search", "load-first", "home-again"])
+    // A saved repository while the news come, and after that.
+    let sync = new_state(false)
+    sync.phase = .Saved
+    run_state(dir, sync.clone(), [.Shot { n: 0 }, .Size { w: 760, h: 520 }, .Shot { n: 1 }], ["sync", "sync-narrow"])
+    sync.phase = .Live
+    sync.synced = "12 new since your last visit"
+    run_state(dir, move sync, [.Shot { n: 0 }], ["synced"])
+    let bad = s.clone()
+    bad.enter("a/b")
+    bad.hear(.Failed { visit: bad.visit, repo: "a/b", pulls: QUICK_PULLS, why: github.Error.NotFound.words(), gone: true }, 1_000_000)
+    run_state(dir, move bad, [.Shot { n: 0 }], ["home-error"])
+    run_state(dir, move s, [.Size { w: 760, h: 520 }, .Shot { n: 0 }], ["home-narrow"])
 }
 
 /// Pictures of a real repository. It loads one time.
 priv fn live_shots(dir: str, repo: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let s = live_state(repo)
-    let load = github.load(repo, FIRST_PULLS, FIRST_PULLS) catch { e => {
+    let load = try { github.read(github.fetch(repo, FIRST_PULLS, FIRST_PULLS)?.view_of())? } catch { e => {
         std.sys.Stdio.eprintln("gitvis: ${e.words()}")
         return 1
     } }
-    s.hear(.Loaded { load: move load }, unix_now())
+    s.hear(.Loaded { visit: 0, pulls: FIRST_PULLS, load: move load }, unix_now())
     run_state(dir, s.clone(), [.Shot { n: 0 }, .Wheel { x: 500.0, y: 400.0, dy: 900.0 }, .Shot { n: 1 }], ["live", "live-older"])
     // The first pull request with a lane.
     let pull: u64 = 0
     for r in s.map.rows { if r.card is .Some(p) { pull = p; break } }
     s.show(pull)
-    let files = github.files(repo, s.repo.pulls[pull].number) catch { github.Error.Failed(_) => [] }
-    s.hear(.Files { number: s.repo.pulls[pull].number, files: move files }, unix_now())
+    let files = github.files(repo, s.repo.pulls[pull].number) catch { github.Error.Failed(_) | github.Error.NotFound => [] }
+    s.hear(.Files { visit: 0, number: s.repo.pulls[pull].number, files: move files }, unix_now())
     run_state(dir, s.clone(), [.Shot { n: 0 }, .Wheel { x: 1000.0, y: 500.0, dy: 700.0 }, .Shot { n: 1 }], ["live-open", "live-diff"])
     s.close()
     s.all = true

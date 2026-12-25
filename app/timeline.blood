@@ -197,9 +197,15 @@ priv fn timeline(mut v: ui.View<Msg>, s: State, w: f32, h: f32, open: f32) {
                 for i in first..end { one_row(mut v, s, i, w, lanes_room, m) }
             }
             } }
+            // More rows come soon.
+            let last = now + s.map.height()
+            if s.phase == .Some && last < view_h { gray_rows(mut v, TIME_W + lanes_room + 8.0, std.num.max(last, 0.0) + 10.0, w, view_h, 1.0) }
             let fall_to = cut - inside + MID
             if falling is .Some(row) { for i in 0..row { fall_to += s.map.rows[i].height() } }
             ahead(mut v, s, now, fall_to, w, lanes_room, m)
+            // The state of the last visit is a little dark until the news are here.
+            let shade = ground().with_alpha(if s.phase == .Saved { 0.5 } else { 0.0 })
+            v.rect("shade", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(shade), blocks_input: false, transition: .Curve(ui.motion.REFLOW.enter) }) })
             if most > 0.0 {
                 let tall = std.num.max(view_h * view_h / all, 32.0)
                 let top = (view_h - tall - 4.0) * scroll / most + 2.0

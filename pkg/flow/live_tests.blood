@@ -43,3 +43,11 @@ test "a patch keeps the line numbers of both sides" {
     assert d[4].text == "⋯" && d[5].number == 33
     assert parse_patch("@@ -1 +1 @@\n a\n b", 1).len() == 1
 }
+
+test "each commit on main has a row, also without pull requests" {
+    let r = live("a/b")
+    let l = Load { name: "a/b", main: "master", me: "me", open: 0 }
+    for i in 0..3 { l.commits.push(LiveCommit { id: "c$i", pull: 0, who: "ana", text: "T$i", at_s: 100 + i.to_i64() }) }
+    r.take(l, 600)
+    assert layout(r, r.events.len(), false).rows.len() == 3
+}

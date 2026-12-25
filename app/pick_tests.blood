@@ -1,0 +1,164 @@
+namespace gitvis
+
+priv fn load_of(name: str, titles: [str]) -> flow.Load {
+    let out = flow.Load { name: name.clone(), main: "main", me: "me", open: 9 }
+    for i in 0..titles.len() {
+        let n = i + 1
+        out.pulls.push(flow.LivePull { number: n, title: titles[i].clone(), branch: "b$n", author: "ana", news: [flow.News { id: "o$n", what: .Open, who: "ana", at_s: 6000 - n.to_i64() * 60 }] })
+    }
+    out
+}
+
+/// A list with two visits, from new to old.
+priv fn listed() -> State {
+    let s = home_state()
+    s.pick.saw("a/old", 100, 1, 0)
+    s.pick.saw("Omacom/omarchy", 200, 2, 0)
+    s
+}
+
+test "a new repository shows the quick load first, and then all" {
+    let s = home_state()
+    s.pick.field = ui.TextField { value: "https://github.com/a/b" }
+    send(mut s, .Look)
+    assert s.place == .Watch && s.phase == .First && s.repo.name == "a/b"
+    s.hear(.Loaded { visit: s.visit, pulls: QUICK_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    assert s.phase == .Some && s.repo.pulls.len() == 1 && s.pick.list.len() == 1
+    s.show(0)
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One", "Two", "Three"]) }, 6000)
+    assert s.phase == .Live && s.repo.pulls.len() == 3 && s.open == .Some(0) && s.waiting() == 0
+    // The events stay in the order of time.
+    for i in 1..s.repo.events.len() { assert s.repo.events[i - 1].at <= s.repo.events[i].at }
+    assert s.pick.list.len() == 1 && s.pick.list[0].open == 9 && s.pick.dirty
+}
+
+test "a quick load after the large one changes nothing" {
+    let s = home_state()
+    s.enter("a/b")
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One", "Two"]) }, 6000)
+    s.hear(.Loaded { visit: s.visit, pulls: QUICK_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    assert s.phase == .Live && s.repo.pulls.len() == 2
+}
+
+test "an answer for an older visit does not count" {
+    let s = home_state()
+    s.enter("a/b")
+    let old = s.visit
+    send(mut s, .Home)
+    s.enter("c/d")
+    s.hear(.Loaded { visit: old, pulls: FIRST_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    s.hear(.Failed { visit: old, repo: "a/b", pulls: FIRST_PULLS, why: "no", gone: true }, 6000)
+    assert s.place == .Watch && s.repo.name == "c/d" && s.phase == .First
+}
+
+test "a wrong name goes back to the field with the reason" {
+    let s = home_state()
+    s.pick.field = ui.TextField { value: "omarchy" }
+    send(mut s, .Look)
+    assert s.place == .Pick && s.pick.error != ""
+    s.enter("a/b")
+    s.hear(.Failed { visit: s.visit, repo: s.repo.name.clone(), pulls: QUICK_PULLS, why: "slow", gone: false }, 0)
+    assert s.place == .Watch
+    s.hear(.Failed { visit: s.visit, repo: s.repo.name.clone(), pulls: QUICK_PULLS, why: "gone", gone: true }, 0)
+    assert s.place == .Pick && s.pick.field.value == "a/b" && s.pick.error == "gone" && s.pick.list.len() == 0
+}
+
+test "a repository that the user watched opens with its last state" {
+    let s = home_state()
+    s.enter("a/b")
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    send(mut s, .Escape)
+    assert s.place == .Pick
+    send(mut s, .Watch { name: "a/b" })
+    assert s.phase == .Saved && s.repo.pulls.len() == 1
+    // Without the network, the last state stays.
+    s.hear(.Failed { visit: s.visit, repo: s.repo.name.clone(), pulls: FIRST_PULLS, why: "no network", gone: false }, 6000)
+    assert s.place == .Watch && s.notice == "no network"
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One", "Two"]) }, 6000)
+    assert s.phase == .Live && s.repo.pulls.len() == 2 && s.notice == ""
+}
+
+test "the text in the field filters the list, and Enter opens the only one" {
+    let s = listed()
+    assert s.pick.hits() == [0, 1] && s.pick.wanted() is .None
+    s.pick.field = ui.TextField { value: "omar" }
+    assert s.pick.hits() == [0] && s.pick.wanted() == .Some("Omacom/omarchy")
+    s.pick.field = ui.TextField { value: "omacom/omarchy" }
+    assert s.pick.wanted() == .Some("Omacom/omarchy")
+    s.pick.field = ui.TextField { value: "x/y" }
+    assert s.pick.hits().len() == 0 && s.pick.wanted() == .Some("x/y")
+}
+
+test "a visit goes to the top, and undo puts a repository back at its place" {
+    let s = listed()
+    s.pick.saw("a/old", 300, 4, 0)
+    assert s.pick.list[0].name == "a/old" && s.pick.list[0].open == 4 && s.pick.list[0].color != s.pick.list[1].color
+    send(mut s, .Drop { name: "a/old" })
+    assert s.pick.list.len() == 1 && s.pick.gone is .Some(_)
+    send(mut s, .Keep)
+    assert s.pick.list.len() == 2 && s.pick.list[0].name == "a/old" && s.pick.gone is .None
+    send(mut s, .Drop { name: "Omacom/omarchy" })
+    send(mut s, .Keep)
+    assert s.pick.list[1].name == "Omacom/omarchy" && s.pick.trash.len() == 0
+    // Without undo, the saved answer goes too.
+    send(mut s, .Drop { name: "a/old" })
+    send(mut s, .Dropped { n: s.pick.drops })
+    send(mut s, .Keep)
+    assert s.pick.list.len() == 1 && s.pick.trash == ["a/old"]
+}
+
+test "the list counts only what changed after the last visit" {
+    let s = listed()
+    s.hear(.Peeked { list: [github.Peek { name: "a/old", open: 7, needs: 1, changes: [150, 101, 100, 50] }] }, 0)
+    assert s.pick.marks(s.pick.list[1]) == (7, 1, 2) && s.pick.marks(s.pick.list[0]) == (2, 0, 0)
+}
+
+test "the list comes back from the text of its file" {
+    let list: Vec<Watched> = [Watched { name: "a/b", color: 3, seen_s: 5, open: 8 }, Watched { name: "--bad" }]
+    let back = list_from(std.json.encode(list))
+    assert back.len() == 1 && back[0].name == "a/b" && back[0].color == 3 && back[0].seen_s == 5 && back[0].open == 8
+    assert list_from("broken").len() == 0 && list_from("").len() == 0
+}
+
+test "a repository stays in the list when the user leaves before the answer" {
+    let p = Pick {}
+    p.ask("omacom/omarchy", 100)
+    p.dirty = false
+    p.ask("torvalds/linux", 200)
+    p.saw("torvalds/linux", 200, 0, 0)
+    assert p.dirty && p.list.len() == 2 && p.list[1].name == "omacom/omarchy" && p.list[1].waits && !p.list[0].waits
+    assert p.list[0].color != p.list[1].color
+    // A new visit does not hide what is new since the last answer.
+    p.ask("omacom/omarchy", 300)
+    assert p.list[0].name == "omacom/omarchy" && p.list[0].seen_s == 100
+    // A name that never had an answer goes, but a repository that the user saw stays.
+    p.refuse("omacom/omarchy")
+    p.refuse("torvalds/linux")
+    assert p.list.len() == 1 && p.list[0].name == "torvalds/linux"
+}
+
+test "a list file of an older GitVis is good" {
+    let list = list_from("[{\"name\":\"torvalds/linux\",\"color\":0,\"seen_s\":1798232923,\"open\":0}]")
+    assert list.len() == 1 && !list[0].waits
+}
+
+test "the end of a sync tells what is new since the last visit" {
+    let s = home_state()
+    s.enter("a/b")
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    // The first visit has no older one to compare with.
+    assert s.synced == "Up to date"
+    send(mut s, .Synced)
+    assert s.synced == ""
+    send(mut s, .Home)
+    send(mut s, .Watch { name: "a/b" })
+    assert s.phase == .Saved && s.synced == ""
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    assert s.synced == "Up to date"
+    // The last visit was before all events.
+    s.pick.list[0].seen_s = 0
+    let now = s.repo.events.filter { e => e.at > 0 }.len()
+    s.phase = .Saved
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One"]) }, 6000)
+    assert now > 0 && s.synced == "$now new since your last visit"
+}
