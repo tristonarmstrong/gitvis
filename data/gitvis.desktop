@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GitVis
+Comment=A repository as a live timeline
+Exec=gitvis
+Icon=gitvis
+Categories=Development;RevisionControl;
+Keywords=git;github;branch;pull request;timeline;
+StartupWMClass=gitvis

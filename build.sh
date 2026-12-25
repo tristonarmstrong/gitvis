@@ -21,6 +21,10 @@ if [ ! -f "$libdir/libwgpu_native.so" ]; then
     mkdir -p "$libdir"; unzip -qo -j "$tmp/w.zip" lib/libwgpu_native.so -d "$libdir"
 fi
 mkdir -p build/lib
-cp -f "$libdir/libwgpu_native.so" build/lib/
+# An open GitVis uses this file. A write into it stops the program, so replace the file only by a move.
+if ! cmp -s "$libdir/libwgpu_native.so" build/lib/libwgpu_native.so; then
+    cp "$libdir/libwgpu_native.so" build/lib/new.so
+    mv -f build/lib/new.so build/lib/libwgpu_native.so
+fi
 BLOOD_JOBS="${BLOOD_JOBS:-4}" tools/b build gitvis.main -o build/gitvis
 echo "Built build/gitvis"

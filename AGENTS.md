@@ -11,6 +11,7 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 ## Commands
 
 - Build: `./build.sh`, then `build/gitvis` or `build/gitvis --busy`.
+- Install for this user, with the icon and the app menu entry: `./install.sh`. Remove: `./install.sh --remove`.
 - Real repository: `build/gitvis OWNER/NAME`, and `build/gitvis --shots DIR OWNER/NAME` for pictures.
 - Tests: `tools/b test pkg/github/`, `tools/b test pkg/flow/`, `tools/b test pkg/sound/`, and `tools/b test app/ --engine vm`. The native engine does not find `libwgpu_native.so`.
 - Sounds as WAV files: `build/gitvis --sounds DIR`.
