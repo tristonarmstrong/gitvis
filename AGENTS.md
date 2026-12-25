@@ -1,0 +1,39 @@
+# GitVis
+
+A native prototype that shows a repository as a live timeline. Blood 0.0.19. The data is a real GitHub repository (read-only) or the invented `rider-app`.
+
+- `pkg/flow`: the events, the pull request rules, the layout (events to rows and lanes) and the sample. It has no UI types.
+- `pkg/github`: loads a repository through the program `gh` (one GraphQL request) and the files of a pull request. `gh` keeps the login.
+- `app`: the window. `live.blood` has the worker that loads every 15 seconds. `state.blood` has the messages, `timeline.blood` the lanes and cards, `panel.blood` the pull request view.
+- `pkg/sound`: `cues.blood` makes the sounds with `audio.sfx` from Blood. `c/speaker.c` mixes and plays them through ALSA.
+- `pkg/ui`, `pkg/abi`: copies from `~/Projects/hemoshot` without tests. Do not edit them. One exception, approved by the user: `ui_gpu_resize` in `pkg/ui/linux/wgpu_linux.c` builds the surface of a window only with the next frame. Keep it when you copy again.
+
+## Commands
+
+- Build: `./build.sh`, then `build/gitvis` or `build/gitvis --busy`.
+- Real repository: `build/gitvis OWNER/NAME`, and `build/gitvis --shots DIR OWNER/NAME` for pictures.
+- Tests: `tools/b test pkg/github/`, `tools/b test pkg/flow/`, `tools/b test pkg/sound/`, and `tools/b test app/ --engine vm`. The native engine does not find `libwgpu_native.so`.
+- Sounds as WAV files: `build/gitvis --sounds DIR`.
+- Pictures without a display: `build/gitvis --shots DIR`. It sends real clicks at fixed positions (`app/shots.blood`).
+
+## Rules
+
+- The color of a line tells the branch. An avatar tells the person.
+- In the sample, the state of a pull request comes only from events (`Repo.record`). In a real repository, it comes from GitHub (`Repo.take`).
+- GitVis changes nothing on GitHub. `record` refuses all actions when `Repo.live` is true.
+- A load adds only events with a new id. Comments of bots do not show. Main shows the merge of each branch, also without a lane.
+- Accept and Merge are two steps. Send back needs a reason.
+- New events wait while the user reads older rows.
+- Use the widgets and colors of `ui.kit`. Make a control only if the kit has none. Exception: Accept and Merge are green, because the primary button of the kit is red.
+- The theme is dark. Sound, live events and the wide spacing are always on. Do not add switches for them.
+- The layout is our own: the strip "Needs you", cards in the timeline, and a panel at the side. The video from the user gives ideas only. Do not copy it.
+- Each decision shows a message with Undo for 7 seconds.
+- All branch lines are one layer behind the rows (`app/lines.blood`). A light runs up each line that is not finished. A new branch grows out of main. At a merge, the color fills the dashed line up to main (`State.landing`, 0.6 s). Then the point falls from its ring through "now" to its row, and the line becomes gray. A request that is sent back falls in the same way. An open pull request makes the other lines weak.
+- The dashes move up to main all the time. The canvas of Blood cannot move dashes, so the timer `march` draws the window 30 times a second while a request waits.
+- A solid line is work that happened. A dashed line is a request that waits: it goes from the newest row of the branch, over the line "now", around a corner to an open ring on main (`app/ahead.blood`). It has no light. A request that was sent back is solid again. A thin line ties a ring or a node to its request. Lines turn with round corners, not with curves.
+- Changes move with the springs of `ui.motion`. `draw` reads `v.width()` and `v.height()`, so a new size draws in one frame.
+- The panel opens and closes with a quick paper sound without notes (`.Open` and `.Close` in `cues.blood`, only `air`). The user does not want a playful note there.
+- The sounds follow the style of blood-lang.org, as the user asked: dry, short, no echo, filtered air with a small tone that falls, and warm low D minor notes for a result. The recipes come from the site (MIT, `pkg/sound/THIRD-PARTY.md`).
+- Each sound has one meaning, and it never plays in the same form two times in a row. The notes, the time and the level change. Hover and scroll make no sound.
+- Live events are quiet and have no end. Only a new need of the user plays the sound for attention.
+- At most 7 branches show, but a branch that needs the user always shows.

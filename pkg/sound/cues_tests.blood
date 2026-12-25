@@ -1,0 +1,71 @@
+namespace sound
+
+priv fn peak(xs: Vec<f32>) -> f32 {
+    let top: f32 = 0.0
+    for x in xs {
+        assert std.f32.is_finite(x)
+        top = std.num.max(top, x.abs())
+    }
+    top
+}
+
+test "each form of each sound has its level and ends in silence" {
+    for one in all() {
+        for form in 0..FORMS {
+            let xs = render(one.1, form, 7, 0.0)
+            let want = audio.db_to_lin(one.1.level())
+            let got = peak(xs)
+            assert got > want * 0.85 && got < want * 1.15
+            assert xs[xs.len() - 1] == 0.0
+        }
+    }
+}
+
+test "a sound never uses the same form twice in a row" {
+    for one in all() {
+        let voice = Voice {}
+        let before: u64 = 0
+        for n in 1..40u64 {
+            // Another sound between them does not change the rule.
+            if one.0 != "tap" { let _ = voice.next(.Tap, n * 1_000_000_000) }
+            let _ = voice.next(one.1, n * 1_000_000_000)
+            let k = one.1.kind()
+            let form = voice.last[k]
+            assert form != before
+            before = form
+        }
+    }
+}
+
+test "many sounds in a short time become softer, but not the call for attention" {
+    let voice = Voice {}
+    let first = peak(voice.next(.Tap, 1_000_000_000))
+    for n in 1..6u64 { let _ = voice.next(.Tap, 1_000_000_000 + n * 80_000_000) }
+    assert peak(voice.next(.Tap, 1_500_000_000)) < first * 0.6
+    assert peak(voice.next(.NeedsYou, 1_510_000_000)) > audio.db_to_lin(Cue.level(.NeedsYou)) * 0.85
+    assert peak(voice.next(.Tap, 9_000_000_000)) > first * 0.75
+}
+
+/// How clear a pitch is, from 0 (noise) to 1: the best match of the sound with itself, some time later.
+priv fn pitch(xs: Vec<f32>) -> f32 {
+    let best: f32 = 0.0
+    for lag in 48..320u64 {
+        let (same, all): (f32, f32) = (0.0, 0.0)
+        for i in 0..2000u64 {
+            same += xs[i * 2] * xs[(i + lag) * 2]
+            all += (xs[i * 2] * xs[i * 2] + xs[(i + lag) * 2] * xs[(i + lag) * 2]) * 0.5
+        }
+        if all > 0.0 { best = std.num.max(best, same / all) }
+    }
+    best
+}
+
+test "the paper sounds have no note" {
+    let note = audio.sfx.Track.new(audio.ms_to_ns(300.0), audio.SR)
+    land(mut note, 0.0, 440.0, true, 0.0)
+    assert pitch(note.samples) > 0.7
+    for form in 0..FORMS {
+        assert pitch(render(.Open, form, 7, 0.0)) < 0.5
+        assert pitch(render(.Close, form, 7, 0.0)) < 0.5
+    }
+}

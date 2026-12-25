@@ -1,0 +1,142 @@
+namespace flow
+
+priv fn small() -> Repo {
+    let r = Repo {
+        people: [Person { name: "Sam", initials: "S" }, Person { name: "Maya", initials: "M" }]
+        branches: [Branch { name: "main" }, Branch { name: "a" }, Branch { name: "b" }, Branch { name: "c" }]
+        pulls: [Pull { number: 1, title: "A", body: "", branch: 1, author: 1, reviewer: ME, checks: [Check { name: "Tests" }] }]
+    }
+    r
+}
+
+priv fn go(mut r: Repo, what: What, who: u64, branch: u64, text: str) -> bool {
+    r.record(Event { what, who, branch, text: text.clone(), at: r.now + 1 })
+}
+
+test "a pull request goes from review to merge" {
+    let r = small()
+    assert go(mut r, .Start, 1, 1, "")
+    assert r.needs().len() == 0
+    assert go(mut r, .Open, 1, 1, "")
+    assert r.needs() == [Need { pull: 0, why: .Review }]
+    assert r.pulls[0].step() == .Decide
+    // A note is necessary.
+    assert !r.act(0, .SendBack, "  ")
+    assert r.act(0, .SendBack, " Too slow ")
+    assert r.pulls[0].note == "Too slow" && r.pulls[0].step() == .WaitFix
+    assert !r.act(0, .Accept, "")
+    assert go(mut r, .Push { commits: 1 }, 1, 1, "Faster")
+    assert r.act(0, .Accept, "")
+    assert r.pulls[0].step() == .WaitChecks
+    assert !r.act(0, .Merge, "")
+    assert go(mut r, .Check { ok: true }, 1, 1, "Tests")
+    assert r.act(0, .Merge, "")
+    assert r.pulls[0].step() == .Done
+    let n = r.events.len()
+    assert !go(mut r, .Push { commits: 1 }, 1, 1, "Late")
+    assert r.events.len() == n
+}
+
+test "new code after an accept needs a new review" {
+    let r = small()
+    assert go(mut r, .Open, 1, 1, "") && r.act(0, .Accept, "")
+    assert go(mut r, .Rewrite, 1, 1, "")
+    assert r.pulls[0].status == .Review
+}
+
+test "commits of one person in a sequence are one row" {
+    let r = small()
+    assert go(mut r, .Push { commits: 1 }, 1, 0, "One") && go(mut r, .Push { commits: 2 }, 1, 0, "Two") && go(mut r, .Push { commits: 1 }, 0, 0, "Three")
+    let m = layout(r, 99, false)
+    assert m.rows.len() == 2
+    assert m.rows[0].event == 2
+    assert m.rows[1].commits == 3 && m.rows[1].event == 1 && m.rows[1].key == 0
+}
+
+test "a merged branch gives its lane to a later branch" {
+    let r = small()
+    assert go(mut r, .Start, 1, 2, "") && go(mut r, .Start, 0, 3, "") && go(mut r, .Merge, 1, 2, "") && go(mut r, .Start, 1, 1, "")
+    let m = layout(r, 99, false)
+    assert m.lanes == 3
+    // Rows are newest first.
+    assert m.rows[0].branch == 1 && m.rows[0].lane == 1 && m.rows[0].bend == .Out
+    assert m.rows[1].bend == .In && m.rows[1].lane == 1
+    assert m.rows[2].lane == 2
+    assert m.rows[1].lines == [Line { lane: 0, branch: 0 }, Line { lane: 1, branch: 2, up: false }, Line { lane: 2, branch: 3 }]
+}
+
+test "the lines of each row join the lines of the next row" {
+    for all in [false, true] {
+        for r in [calm(), busy()] {
+            let m = layout(r, r.events.len(), all)
+            for i in 1..m.rows.len() {
+                let up: Vec<Line> = m.rows[i].lines.filter { l => l.up }
+                let down: Vec<Line> = m.rows[i - 1].lines.filter { l => l.down }
+                assert up.len() == down.len()
+                for k in 0..up.len() { assert up[k].lane == down[k].lane && up[k].branch == down[k].branch }
+            }
+        }
+    }
+}
+
+test "busy data folds quiet branches and keeps what needs the user" {
+    let r = busy()
+    let m = layout(r, r.events.len(), false)
+    assert m.lanes <= MAX_ACTIVE + 1
+    let used: Set<u64> = Set.new()
+    for l in m.rows[0].lines { if l.branch != MAIN { assert used.insert(m.colors[l.branch]) } }
+    assert m.quiet >= 20 && m.quiet_events > 0
+    for n in r.needs() { assert m.card_top(n.pull) is .Some(_) }
+    assert layout(r, r.events.len(), true).quiet == 0
+}
+
+test "all live events of the sample can happen" {
+    for sample in [calm(), busy()] {
+        let r = sample.clone()
+        for e in arrivals() { assert r.record(Event { at: r.now + 1, ..e.clone() }) }
+    }
+}
+
+test "a diff gets line numbers" {
+    let d = parse_diff(10, [" a", "-b", "+c", "+d", " e"])
+    assert d.len() == 5
+    assert d[1].number == 11 && d[2].number == 11 && d[3].number == 12 && d[4].number == 13
+    let f = File { path: "x", lines: move d }
+    assert f.size() == (2, 1)
+}
+
+test "short times" {
+    assert ago(100, 100) == "now" && ago(100, 88) == "12m" && ago(1000, 700) == "5h" && ago(5000, 0) == "3d"
+}
+
+test "checks with the same result in a sequence are one row" {
+    let r = small()
+    assert go(mut r, .Check { ok: true }, 1, 1, "Tests") && go(mut r, .Check { ok: true }, 1, 1, "Build") && go(mut r, .Check { ok: false }, 1, 1, "Lint")
+    let m = layout(r, 99, false)
+    assert m.rows.len() == 2 && m.rows[0].checks == 1 && m.rows[1].checks == 2
+}
+
+test "a row covers its complete height" {
+    let r = calm()
+    let m = layout(r, r.events.len(), false)
+    assert m.row_at(0.0) == .Some(0) && m.row_at(m.height()) is .None
+    assert m.row_at(m.rows[0].height()) == .Some(1)
+}
+
+test "new code runs the checks again" {
+    let r = small()
+    assert go(mut r, .Open, 1, 1, "") && go(mut r, .Check { ok: true }, 1, 1, "Tests")
+    assert r.pulls[0].checks_state() == .Passed && go(mut r, .Push { commits: 1 }, 1, 1, "More")
+    assert r.pulls[0].checks_state() == .Running
+}
+
+test "the live work of the sample has no end" {
+    let r = calm()
+    for e in arrivals() { assert r.record(Event { at: r.now + 1, ..e.clone() }) }
+    for n in 0..60u64 {
+        let e = more(r, n)
+        assert r.record(move e)
+    }
+    let m = layout(r, r.events.len(), false)
+    assert m.lanes <= MAX_ACTIVE + 1 && m.merged[2]
+}

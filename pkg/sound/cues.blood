@@ -1,0 +1,351 @@
+/// Each sound has one meaning. Its rhythm and direction stay the same, so that the user knows it.
+/// Its pitch changes a little on each play, so that it does not become tiring.
+///
+/// The style and most of the numbers come from the sounds of blood-lang.org (`Click.ts`, `StreamSfx.ts` and
+/// `bloodSfx.ts`, MIT license, see `THIRD-PARTY.md`): dry and short, filtered air with a small tone that
+/// falls, and warm low notes in D minor for a result. There is no echo.
+namespace sound
+
+@derive(Copy, Eq) pub enum Cue {
+    /// A small control.
+    Tap
+    Switch { on: bool }
+    /// A pull request opens or closes: a sheet of paper that moves. These two sounds have no notes.
+    Open
+    Close
+    /// A tap and a warm fifth: the work can go on.
+    Accept
+    /// A soft low stop. It is not an error.
+    SendBack
+    AskAgain
+    /// A low hit, and notes that climb and land: the work is in main.
+    Merge
+    /// The last decision does not count any more.
+    Undo
+    /// The action is not possible.
+    Refused
+    /// Another person did something. Each person has a place between left and right, and a range of notes.
+    Event { who: u64 }
+    /// Something new waits for the user. This is the only live sound that asks for attention.
+    NeedsYou
+    ChecksPassed
+    ChecksFailed
+}
+
+/// D minor pentatonic, from D3.
+priv const SCALE: [f64; 9] = [146.83, 174.61, 196.0, 220.0, 261.63, 293.66, 349.23, 392.0, 440.0]
+/// The pitch of the sounds without a clear note, one for each form.
+priv const PITCHES: [f64; 5] = [1.0, 0.92, 1.08, 0.96, 1.13]
+/// The number of forms of each sound.
+pub const FORMS: u64 = 5
+
+fn Cue.kind(c: Cue) -> u64 {
+    match c {
+        .Tap => 0
+        .Switch { .. } => 1
+        .Open => 2
+        .Close => 3
+        .Accept => 4
+        .SendBack => 5
+        .AskAgain => 6
+        .Merge => 7
+        .Refused => 8
+        .Event { .. } => 9
+        .NeedsYou => 10
+        .ChecksPassed => 11
+        .ChecksFailed => 12
+        .Undo => 13
+    }
+}
+
+/// The highest level in decibels. Live events are quiet, because they come without a request.
+pub fn Cue.level(c: Cue) -> f32 {
+    match c {
+        .Event { .. } => -27.0
+        .Switch { .. } | .Close | .ChecksPassed => -23.0
+        .Tap | .Open => -21.0
+        .Undo | .ChecksFailed | .Refused => -19.0
+        .SendBack | .AskAgain => -17.0
+        .Accept | .NeedsYou => -16.0
+        .Merge => -14.0
+    }
+}
+
+priv fn length_ms(c: Cue) -> f64 {
+    match c {
+        .Tap | .Switch { .. } | .Open | .Close | .Event { .. } | .ChecksPassed => 110.0
+        .SendBack | .ChecksFailed => 150.0
+        .Refused => 230.0
+        .AskAgain | .Undo | .Accept => 340.0
+        .NeedsYou => 480.0
+        .Merge => 660.0
+    }
+}
+
+/// The memory between two sounds: the last form of each sound, and how busy the last second was.
+pub struct Voice {
+    priv seed: u64 = 0
+    /// The last form of each kind plus one. 0: none.
+    priv last: [u64; 14] = [0; 14]
+    priv heat: f64 = 0.0
+    priv at_ns: u64 = 0
+}
+
+pub fn Voice.new() -> Voice { Voice {} }
+
+/// The samples of the next play of `c` at the time `now_ns`. The form is never the last form of the
+/// same sound. Many sounds in a short time become softer.
+pub fn Voice.next(mut p: Voice, c: Cue, now_ns: u64) -> Vec<f32> {
+    p.seed += 1
+    let k = c.kind()
+    let form = mix(p.seed) % FORMS
+    if form + 1 == p.last[k] { form = (form + 1 + mix(p.seed + 77) % (FORMS - 1)) % FORMS }
+    p.last[k] = form + 1
+    let gone = if now_ns > p.at_ns { (now_ns - p.at_ns).to_f64() / 900_000_000.0 } else { 0.0 }
+    p.heat = p.heat / (1.0 + gone * gone * 4.0)
+    p.at_ns = now_ns
+    // The sound that asks for attention keeps its level.
+    let soft = if c == .NeedsYou { 0.0 } else { std.num.min(p.heat, 4.0) * 2.0 }
+    p.heat += 1.0
+    render(c, form, p.seed, (0.0 - soft).to_f32())
+}
+
+priv fn mix(x: u64) -> u64 {
+    let a = x.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let b = (a ^ (a >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    b ^ (b >> 32)
+}
+
+@derive(Copy, Eq) priv enum Wave { Sine, Triangle, Saw }
+
+/// The level of one voice: it rises to `peak` in `attack_ms`, and falls to silence at the end of `ms`.
+@derive(Copy) priv struct Swell { at_ms: f64, peak: f64, attack_ms: f64, ms: f64, pan: f64 = 0.0 }
+
+priv const FLOOR: f64 = 0.0001
+
+priv fn Swell.level(w: Swell, ms: f64) -> f64 {
+    if ms < w.attack_ms { FLOOR * std.f64.exp(ms / w.attack_ms * std.f64.ln(w.peak / FLOOR)) }
+    else { w.peak * std.f64.exp((ms - w.attack_ms) / (w.ms - w.attack_ms) * std.f64.ln(FLOOR / w.peak)) }
+}
+
+/// The first sample of a voice, and the number of samples that fit in the track.
+priv fn Swell.span(w: Swell, t: audio.sfx.Track) -> (u64, u64) {
+    let all = t.samples.len() / 2
+    let first = std.num.min((std.num.max(w.at_ms, 0.0) * RATE / 1000.0).to_u64(), all)
+    (first, std.num.min((w.ms * RATE / 1000.0).to_u64(), all - first))
+}
+
+priv const RATE: f64 = 48000.0
+
+priv fn put(mut t: audio.sfx.Track, at: u64, x: f64, pan: f64) {
+    t.samples[at * 2] = t.samples[at * 2] + (x * (1.0 - pan * 0.6)).to_f32()
+    t.samples[at * 2 + 1] = t.samples[at * 2 + 1] + (x * (1.0 + pan * 0.6)).to_f32()
+}
+
+/// A sine that moves from one pitch to another.
+priv fn tone(mut t: audio.sfx.Track, w: Swell, from: f64, to: f64) {
+    let (first, count) = w.span(t)
+    let hz = from
+    let step = std.f64.exp(std.f64.ln(to / from) / (w.ms * RATE / 1000.0))
+    let phase = 0.0
+    for i in 0..count {
+        put(mut t, first + i, std.f64.sin(phase) * w.level(i.to_f64() * 1000.0 / RATE), w.pan)
+        phase += std.f64.TAU * hz / RATE
+        hz = hz * step
+    }
+}
+
+/// A filter with two poles. `band`: only the pitch `hz` and its neighbors pass. If not, all below `hz` passes.
+priv struct Filter { b0: f64 = 0.0, b1: f64 = 0.0, b2: f64 = 0.0, a1: f64 = 0.0, a2: f64 = 0.0, x1: f64 = 0.0, x2: f64 = 0.0, y1: f64 = 0.0, y2: f64 = 0.0 }
+
+priv fn Filter.tune(mut f: Filter, band: bool, hz: f64, q: f64) {
+    let w = std.f64.TAU * hz / RATE
+    let (sin, cos) = (std.f64.sin(w), std.f64.cos(w))
+    let alpha = sin / (2.0 * q)
+    let a0 = 1.0 + alpha
+    f.a1 = -2.0 * cos / a0
+    f.a2 = (1.0 - alpha) / a0
+    f.b0 = (if band { alpha } else { (1.0 - cos) * 0.5 }) / a0
+    f.b1 = (if band { 0.0 } else { 1.0 - cos }) / a0
+    f.b2 = (if band { 0.0 - alpha } else { (1.0 - cos) * 0.5 }) / a0
+}
+
+priv fn Filter.pass(mut f: Filter, x: f64) -> f64 {
+    let y = f.b0 * x + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2
+    f.x2 = f.x1
+    f.x1 = x
+    f.y2 = f.y1
+    f.y1 = y
+    y
+}
+
+/// Noise through a band that moves from one pitch to another. It is the click, the paper and the wind.
+priv fn air(mut t: audio.sfx.Track, w: Swell, from: f64, to: f64, q: f64) {
+    let (first, count) = w.span(t)
+    let turn = std.f64.ln(to / from)
+    let f = Filter {}
+    for i in 0..count {
+        let ms = i.to_f64() * 1000.0 / RATE
+        if i % 8 == 0 { f.tune(true, from * std.f64.exp(turn * ms / w.ms), q) }
+        let x = f.pass(t.white_noise())
+        put(mut t, first + i, x * w.level(ms), w.pan)
+    }
+}
+
+/// Two waves through a filter that closes: a warm low note. Each wave moves from its first to its second pitch.
+@derive(Copy) priv struct Warm { waves: (Wave, Wave), one: (f64, f64), two: (f64, f64), open: f64, shut: f64, q: f64 = 1.12 }
+
+priv fn wave(k: Wave, turns: f64) -> f64 {
+    let x = turns - std.f64.floor(turns)
+    match k {
+        .Sine => std.f64.sin(x * std.f64.TAU)
+        .Triangle => if x < 0.25 { x * 4.0 } else if x < 0.75 { 2.0 - x * 4.0 } else { x * 4.0 - 4.0 }
+        .Saw => if x < 0.5 { x * 2.0 } else { x * 2.0 - 2.0 }
+    }
+}
+
+priv fn warm(mut t: audio.sfx.Track, w: Swell, n: Warm) {
+    let (first, count) = w.span(t)
+    let (go1, go2, close) = (std.f64.ln(n.one.1 / n.one.0), std.f64.ln(n.two.1 / n.two.0), std.f64.ln(n.shut / n.open))
+    let (p1, p2): (f64, f64) = (0.0, 0.0)
+    let f = Filter {}
+    for i in 0..count {
+        let ms = i.to_f64() * 1000.0 / RATE
+        let part = ms / w.ms
+        if i % 8 == 0 { f.tune(false, n.open * std.f64.exp(close * part), n.q) }
+        let x = f.pass(wave(n.waves.0, p1) + wave(n.waves.1, p2))
+        p1 += n.one.0 * std.f64.exp(go1 * part) / RATE
+        p2 += n.two.0 * std.f64.exp(go2 * part) / RATE
+        put(mut t, first + i, x * w.level(ms), w.pan)
+    }
+}
+
+/// A result lands on a note, with the octave below it.
+priv fn land(mut t: audio.sfx.Track, at_ms: f64, hz: f64, last: bool, pan: f64) {
+    let ms = if last { 280.0 } else { 110.0 }
+    warm(mut t, Swell { at_ms, peak: if last { 0.13 } else { 0.095 }, attack_ms: 4.0, ms, pan },
+        Warm { waves: (.Triangle, .Sine), one: (hz, hz), two: (hz * 0.5, hz * 0.5), open: std.num.min(1100.0, hz * 2.8), shut: std.num.max(180.0, hz * 1.1) })
+}
+
+/// A short, crisp tap.
+priv fn tap(mut t: audio.sfx.Track, at_ms: f64, p: f64, gain: f64, pan: f64) {
+    air(mut t, Swell { at_ms, peak: 0.068 * gain, attack_ms: 0.8, ms: 17.0, pan }, 4100.0 * p, 2800.0 * p, 1.5)
+    tone(mut t, Swell { at_ms, peak: 0.056 * gain, attack_ms: 1.0, ms: 48.0, pan }, 960.0 * p, 1180.0 * p)
+    tone(mut t, Swell { at_ms, peak: 0.02 * gain, attack_ms: 1.2, ms: 36.0, pan }, 480.0 * p, 440.0 * p)
+}
+
+/// Makes the samples of a sound. The same numbers give the same samples.
+pub fn render(c: Cue, form: u64, seed: u64, change_db: f32) -> Vec<f32> {
+    let t = audio.sfx.Track.new(audio.ms_to_ns(length_ms(c)), audio.SR)
+    t.rng = mix(seed) | 1
+    let f = form % FORMS
+    // Small changes on top of the form: a hand does not hit twice in the same way.
+    let p = PITCHES[f] * (1.0 + t.white_noise() * 0.015)
+    let long = 1.0 + t.white_noise() * 0.1
+    let late = t.white_noise() * 5.0
+    match c {
+        .Tap => {
+            air(mut t, Swell { at_ms: 0.0, peak: 0.19, attack_ms: 0.8, ms: 14.0 }, 3400.0 * p, 2300.0 * p, 1.1)
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.08, attack_ms: 1.0, ms: 22.0 }, 1590.0 * p, 795.0 * p)
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.08, attack_ms: 2.0, ms: 40.0 }, 210.0 * p, 120.0 * p)
+        }
+        .Switch { on } => {
+            // On is higher and goes up. Off is lower and goes down.
+            if on {
+                air(mut t, Swell { at_ms: 0.0, peak: 0.082, attack_ms: 0.7, ms: 16.0 }, 4600.0 * p, 3400.0 * p, 2.0)
+                tone(mut t, Swell { at_ms: 0.0, peak: 0.052, attack_ms: 0.8, ms: 28.0 }, 1340.0 * p, 1460.0 * p)
+            } else {
+                air(mut t, Swell { at_ms: 0.0, peak: 0.068, attack_ms: 0.7, ms: 15.0 }, 3200.0 * p, 2300.0 * p, 1.9)
+                tone(mut t, Swell { at_ms: 0.0, peak: 0.042, attack_ms: 0.8, ms: 24.0 }, 860.0 * p, 710.0 * p)
+            }
+        }
+        .Open => {
+            // Only air, no tone: the sheet slides in, and its edge taps.
+            let ms = 60.0 * long
+            air(mut t, Swell { at_ms: 0.0, peak: 0.1, attack_ms: 9.0, ms, pan: 0.35 }, 980.0 * p, 2600.0 * p, 1.5)
+            air(mut t, Swell { at_ms: ms * 0.72, peak: 0.03, attack_ms: 0.7, ms: 16.0, pan: 0.2 }, 3200.0 * p, 2300.0 * p, 1.9)
+        }
+        .Close => air(mut t, Swell { at_ms: 0.0, peak: 0.078, attack_ms: 1.5, ms: 42.0 * long, pan: 0.3 }, 2200.0 * p, 780.0 * p, 1.9)
+        .Accept => {
+            let root = [SCALE[0], SCALE[1], SCALE[2], SCALE[0] * 0.8909, SCALE[3]][f]
+            tap(mut t, 0.0, p, 0.8, 0.0)
+            warm(mut t, Swell { at_ms: 14.0, peak: 0.11, attack_ms: 10.0, ms: 280.0 * long },
+                Warm { waves: (.Triangle, .Sine), one: (root, root), two: (root * 1.4983, root * 1.4983), open: 680.0, shut: 240.0 })
+        }
+        .SendBack => {
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.066, attack_ms: 1.5, ms: 90.0 * long }, 185.0 * p, 82.0 * p)
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.032, attack_ms: 1.0, ms: 48.0 }, 310.0 * p, 148.0 * p)
+            air(mut t, Swell { at_ms: 0.0, peak: 0.064, attack_ms: 1.0, ms: 26.0 }, 1450.0 * p, 620.0 * p, 2.2)
+        }
+        .AskAgain => {
+            // A lift: the request goes to main again.
+            let hz = 110.0 * p
+            air(mut t, Swell { at_ms: 0.0, peak: 0.05, attack_ms: 8.0, ms: 52.0 }, 980.0 * p, 2600.0 * p, 1.5)
+            warm(mut t, Swell { at_ms: 0.0, peak: 0.095, attack_ms: 24.0, ms: 230.0 * long },
+                Warm { waves: (.Saw, .Sine), one: (hz, hz * 1.4983), two: (hz * 1.4983, hz * 2.245), open: 260.0, shut: 720.0 })
+        }
+        .Merge => {
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.13, attack_ms: 1.2, ms: 90.0 }, 168.0 * p, 92.0 * p)
+            air(mut t, Swell { at_ms: 0.0, peak: 0.075, attack_ms: 0.6, ms: 20.0 }, 1250.0 * p, 620.0 * p, 1.8)
+            let steps: [[u64; 4]; 5] = [[0, 2, 3, 5], [0, 1, 3, 5], [1, 3, 4, 6], [2, 3, 5, 7], [0, 3, 5, 8]]
+            for i in 0..4u64 { land(mut t, 60.0 + i.to_f64() * 72.0 + late * (i % 2).to_f64(), SCALE[steps[f][i]], i == 3, i.to_f64() * 0.14 - 0.21) }
+        }
+        .Undo => {
+            // It backs away.
+            air(mut t, Swell { at_ms: 0.0, peak: 0.09, attack_ms: 40.0, ms: 260.0 * long }, 1300.0 * p, 220.0 * p, 1.3)
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.08, attack_ms: 30.0, ms: 260.0 * long }, 174.0 * p, 65.0 * p)
+        }
+        .Refused => for i in 0..2u64 {
+            let hz = (if i == 0 { 233.0 } else { 165.0 }) * p
+            let at_ms = i.to_f64() * (95.0 + late)
+            tone(mut t, Swell { at_ms, peak: 0.07, attack_ms: 2.0, ms: 85.0 }, hz, hz * 0.94)
+            tone(mut t, Swell { at_ms, peak: 0.026, attack_ms: 2.0, ms: 60.0 }, hz * 3.0, hz * 2.8)
+            air(mut t, Swell { at_ms, peak: 0.03, attack_ms: 1.0, ms: 16.0 }, 1300.0 * p, 700.0 * p, 2.2)
+        }
+        .Event { who } => {
+            // Each person has a place and a pitch.
+            let pan = ((who % 5).to_f64() - 2.0) * 0.3
+            let own = p * (0.86 + (who % 4).to_f64() * 0.13)
+            air(mut t, Swell { at_ms: 0.0, peak: 0.068, attack_ms: 0.7, ms: 15.0, pan }, 3200.0 * own, 2300.0 * own, 1.9)
+            tone(mut t, Swell { at_ms: 0.0, peak: 0.042, attack_ms: 0.8, ms: 24.0 * long, pan }, 860.0 * own, 710.0 * own)
+        }
+        .NeedsYou => {
+            let pairs: [(u64, u64); 5] = [(3, 5), (2, 5), (5, 7), (3, 6), (5, 8)]
+            tap(mut t, 0.0, p, 0.9, 0.1)
+            land(mut t, 0.0, SCALE[pairs[f].0], false, 0.1)
+            tap(mut t, 130.0 + late, p * 1.12, 0.7, 0.1)
+            land(mut t, 130.0 + late, SCALE[pairs[f].1], true, 0.1)
+        }
+        .ChecksPassed => tap(mut t, 0.0, p, 1.0, 0.2)
+        .ChecksFailed => {
+            // Two pitches that do not fit together, and a dead stop.
+            warm(mut t, Swell { at_ms: 0.0, peak: 0.19, attack_ms: 4.0, ms: 95.0 * long },
+                Warm { waves: (.Triangle, .Saw), one: (92.0 * p, 64.0 * p), two: (130.0 * p, 90.0 * p), open: 340.0, shut: 110.0 })
+        }
+    }
+    finish(mut t.samples, audio.db_to_lin(c.level() + change_db + t.white_noise().to_f32() * 0.7))
+    move t.samples
+}
+
+/// Sets the highest level, and fades the end so that no click comes.
+priv fn finish(mut samples: Vec<f32>, peak: f32) {
+    let top: f32 = 0.0
+    for x in samples { top = std.num.max(top, x.abs()) }
+    if top <= 0.0 { return }
+    let gain = peak / top
+    let n = samples.len()
+    let fade: u64 = 480
+    for i in 0..n {
+        let left = n - 1 - i
+        samples[i] = samples[i] * gain * (if left < fade { left.to_f32() / fade.to_f32() } else { 1.0 })
+    }
+}
+
+/// All sounds, for a listen and for tests.
+pub fn all() -> Vec<(str, Cue)> {
+    [
+        ("tap", .Tap), ("switch-on", .Switch { on: true }), ("switch-off", .Switch { on: false }), ("open", .Open), ("close", .Close),
+        ("accept", .Accept), ("send-back", .SendBack), ("ask-again", .AskAgain), ("merge", .Merge), ("undo", .Undo), ("refused", .Refused),
+        ("event-leo", .Event { who: 2 }), ("event-maya", .Event { who: 1 }), ("needs-you", .NeedsYou), ("checks-passed", .ChecksPassed), ("checks-failed", .ChecksFailed),
+    ]
+}

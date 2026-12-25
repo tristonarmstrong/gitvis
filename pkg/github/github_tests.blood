@@ -1,0 +1,23 @@
+namespace github
+
+priv const ANSWER: str = r#"{"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":"a/b","open":{"totalCount":3},
+"defaultBranchRef":{"name":"trunk","target":{"history":{"nodes":[{"oid":"c1","messageHeadline":"T (#7)","committedDate":"2026-12-25T10:00:00Z","author":{"name":"Ana","user":null},"associatedPullRequests":{"nodes":[{"number":7}]}}]}}},
+"pullRequests":{"nodes":[{"id":"P7","number":7,"title":"T \"x\"","bodyText":null,"isDraft":false,"state":"OPEN","createdAt":"2026-12-25T09:00:00Z","headRefName":"fix","additions":2,"deletions":1,"changedFiles":1,
+"author":null,"reviewRequests":{"nodes":[{"requestedReviewer":null},{"requestedReviewer":{"login":"bo"}},{"requestedReviewer":{"login":"me"}}]},
+"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"ci","conclusion":null,"status":"QUEUED"},{"__typename":"StatusContext","context":"old","state":"SUCCESS"}]}}}}]},
+"timelineItems":{"nodes":[{"__typename":"PullRequestCommit","id":"k1","commit":{"messageHeadline":"One","committedDate":"2026-12-25T08:59:00Z","author":{"name":"Ana","user":{"login":"ana"}}}},
+{"__typename":"PullRequestReview","id":"r1","createdAt":"2026-12-25T09:30:00Z","state":"CHANGES_REQUESTED","bodyText":"Too slow","author":{"login":"bo"}}]}}]}}}}"#
+
+test "an answer of GitHub becomes a load" {
+    let l = parse(std.bytes.of_str(ANSWER).view_of()) catch { std.json.Bad { .. } => { assert false; return } }
+    assert l.name == "a/b" && l.main == "trunk" && l.me == "me" && l.open == 3
+    assert l.commits[0].pull == 7 && l.commits[0].who == "Ana"
+    let p = l.pulls[0].clone()
+    assert p.author == "ghost" && p.reviewer == "me" && p.status == .SentBack && p.note == "Too slow"
+    assert p.checks[0].state == .Running && p.checks[1].state == .Passed
+    assert p.news.len() == 3 && p.news[1].who == "ana" && p.news[1].at_s == p.news[0].at_s - 60
+}
+
+test "only a name of a repository goes to gh" {
+    assert is_name("omacom/omarchy") && !is_name("omarchy") && !is_name("a/b/c") && !is_name("a/b?x=1") && !is_name("--x/y") && !is_name("/b")
+}

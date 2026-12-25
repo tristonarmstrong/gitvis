@@ -1,0 +1,289 @@
+/// The part above the line "now": what waits to go into main. Its lines are dashed, because it did not happen yet.
+namespace gitvis
+
+/// The distance between two open ends, and between the last one and "now".
+priv const AHEAD_STEP: f32 = 30.0
+priv const AHEAD_FOOT: f32 = 36.0
+/// The space above the first open end.
+priv const AHEAD_TOP: f32 = 18.0
+/// More open ends than this push the timeline away. The others stop at "now".
+priv const MAX_AHEAD: u64 = 7
+/// A dash and its gap, the part that the dash takes, and its speed in points for each second.
+priv const DASH: f32 = 8.0
+priv const DASH_DUTY: f32 = 0.56
+priv const DASH_SPEED: f32 = 20.0
+/// The color fills a line before its branch goes into main.
+pub const LAND_NS: u64 = 620_000_000
+
+/// A pull request that waits for a review or a merge.
+@derive(Copy) pub struct Wait {
+    pull: u64
+    branch: u64
+    lane: u64
+    /// The newest row of the branch. Above it, the line is dashed.
+    row: u64
+    /// It has an open end at main.
+    ends: bool = true
+    fresh: bool = false
+}
+
+/// A point that falls from its open end, through "now", to its row in the past.
+@derive(Copy) pub struct Fall {
+    branch: u64
+    /// The distance above "now" where it starts.
+    from: f32
+    /// It fell because of a merge. If not, the work was sent back.
+    merge: bool
+}
+
+/// The pull requests that wait. The lane at the right comes first, so that the lines do not cross.
+pub fn waits(repo: flow.Repo, map: flow.Map, before: Vec<Wait>) -> Vec<Wait> {
+    let out: Vec<Wait> = []
+    if map.rows.len() == 0 { return out }
+    for l in map.rows[0].lines {
+        if l.branch == flow.MAIN || !l.up || map.merged[l.branch] || map.closed[l.branch] { continue }
+        let .Some(p) = repo.pull_of(l.branch) else { continue }
+        if repo.pulls[p].status != .Review && repo.pulls[p].status != .Accepted { continue }
+        for i in 0..map.rows.len() {
+            if map.rows[i].branch == l.branch {
+                let known = false
+                for w in before { if w.branch == l.branch { known = true } }
+                out.push(Wait { pull: p, branch: l.branch, lane: l.lane, row: i, fresh: !known })
+                break
+            }
+        }
+    }
+    // The newest ones keep their open ends.
+    out.sort_by({ a, b => a.row.cmp(b.row) })
+    for i in 0..out.len() { out[i].ends = i < MAX_AHEAD }
+    out.sort_by({ a, b => b.lane.cmp(a.lane) })
+    out
+}
+
+/// The height of the part above "now".
+pub fn State.ahead_h(s: State) -> f32 {
+    let n: u64 = 0
+    for w in s.waits { if w.ends { n += 1 } }
+    if n == 0 { 22.0 } else { AHEAD_TOP + AHEAD_FOOT + (n - 1).to_f32() * AHEAD_STEP }
+}
+
+/// The distance from "now" up to the open end `i` of `s.waits`.
+fn State.ahead_at(s: State, i: u64) -> f32 {
+    let below: u64 = 0
+    for k in i + 1..s.waits.len() { if s.waits[k].ends { below += 1 } }
+    AHEAD_FOOT + below.to_f32() * AHEAD_STEP
+}
+
+/// The pull request at a distance above "now".
+fn State.ahead_pull(s: State, up: f32) -> Option<u64> {
+    for i in 0..s.waits.len() {
+        if s.waits[i].ends && (s.ahead_at(i) - up).abs() < AHEAD_STEP / 2.0 { return .Some(s.waits[i].pull) }
+    }
+    .None
+}
+
+/// The first new event that takes an open end away, as the place in `s.waits`.
+fn State.leaves(s: State, merge: bool) -> Option<u64> {
+    for e in s.fresh..s.shown {
+        if e >= s.repo.events.len() { break }
+        let what = s.repo.events[e].what
+        if if merge { what != .Merge } else { what != .SendBack } { continue }
+        for i in 0..s.waits.len() { if s.waits[i].ends && s.waits[i].branch == s.repo.events[e].branch { return .Some(i) } }
+    }
+    .None
+}
+
+/// The row of the point that falls.
+fn State.fall_row(s: State) -> Option<u64> {
+    let .Some(f) = s.fall else { return .None }
+    for i in 0..s.map.rows.len() {
+        if s.map.rows[i].event < s.fresh { break }
+        if s.map.rows[i].branch == f.branch && (!f.merge || s.map.rows[i].bend == .In) { return .Some(i) }
+    }
+    .None
+}
+
+/// The row above which the line of a branch is dashed.
+fn State.dashed_from(s: State, branch: u64) -> Option<u64> {
+    for w in s.waits { if w.branch == branch { return .Some(w.row) } }
+    .None
+}
+
+/// The dashes of the lines that wait. They move up to main all the time. The line "now" is the zero point of the pattern.
+@derive(Copy) priv struct March { on: bool = false, t_ns: u64 = 0 }
+
+/// How far the pattern is at a point `along` the line, from 0 to `DASH`.
+priv fn March.at(d: March, along: f32) -> f32 {
+    let period = (DASH / DASH_SPEED * 1000.0).to_u64() * 1_000_000
+    let moved = (d.t_ns % period).to_f32() / period.to_f32() * DASH
+    let x = (along - moved) % DASH
+    if x < 0.0 { x + DASH } else { x }
+}
+
+/// A straight part of a line. `along` is the place of `a` in the pattern.
+priv fn stretch(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, along: f32, st: ui.canvas.StrokeStyle, d: March) {
+    if !d.on {
+        c.line(a, b, st)
+        return
+    }
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.1 { return }
+    // The stroke starts at the last full dash before `a`, and its window hides that part.
+    let back = d.at(along)
+    let all = len + back
+    let first = ui.canvas.Pt.new(a.x - dx / len * back, a.y - dy / len * back)
+    c.line(first, b, ui.canvas.StrokeStyle { s0: back / all, s1: (back + len * st.s1) / all, dash_period: DASH, dash_duty: DASH_DUTY, caps: ui.CAP_DASH, ..st })
+}
+
+/// A round corner of length `len`. A curve cannot start earlier, so each dash is one stroke.
+priv fn corner(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, ctrl: ui.canvas.Pt, b: ui.canvas.Pt, len: f32, along: f32, st: ui.canvas.StrokeStyle, d: March) {
+    if !d.on {
+        c.quad_bezier(a, ctrl, b, st)
+        return
+    }
+    let at = 0.0 - d.at(along)
+    while at < len * st.s1 {
+        let from = std.num.max(at, 0.0)
+        let to = std.num.min(at + DASH * DASH_DUTY, len * st.s1)
+        if to > from { c.quad_bezier(a, ctrl, b, st.sliced(from / len, to / len)) }
+        at += DASH
+    }
+}
+
+/// A line from `old` to the newer point `new`. It goes over at the height `mid`, with round corners. `done` draws only a part.
+priv fn elbow(mut c: ui.canvas.Ctx, old: ui.canvas.Pt, new: ui.canvas.Pt, mid: f32, st: ui.canvas.StrokeStyle, d: March, done: f32) {
+    let wide = (new.x - old.x).abs()
+    let r = std.num.min(std.num.min(10.0, wide / 2.0), std.num.max(std.num.min(old.y - mid, mid - new.y), 0.0))
+    let way: f32 = if new.x > old.x { 1.0 } else { -1.0 }
+    let turn = r * 1.623
+    let lens: [f32; 5] = [std.num.max(old.y - mid - r, 0.0), turn, wide - 2.0 * r, turn, std.num.max(mid - r - new.y, 0.0)]
+    let left = (lens[0] + lens[1] + lens[2] + lens[3] + lens[4]) * done
+    let along: f32 = 0.0
+    for i in 0..5u64 {
+        let len = lens[i]
+        if left <= 0.0 { return }
+        if len > 0.1 {
+            let one = st.sliced(0.0, std.num.min(left / len, 1.0))
+            match i {
+                0 => stretch(mut c, old, ui.canvas.Pt.new(old.x, mid + r), along, one, d)
+                1 => corner(mut c, ui.canvas.Pt.new(old.x, mid + r), ui.canvas.Pt.new(old.x, mid), ui.canvas.Pt.new(old.x + way * r, mid), len, along, one, d)
+                2 => stretch(mut c, ui.canvas.Pt.new(old.x + way * r, mid), ui.canvas.Pt.new(new.x - way * r, mid), along, one, d)
+                3 => corner(mut c, ui.canvas.Pt.new(new.x - way * r, mid), ui.canvas.Pt.new(new.x, mid), ui.canvas.Pt.new(new.x, mid - r), len, along, one, d)
+                _ => stretch(mut c, ui.canvas.Pt.new(new.x, mid - r), new, along, one, d)
+            }
+        }
+        left -= len
+        along += len
+    }
+}
+
+priv fn circle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(x, y), r, 0.0, 6.2832, st)
+}
+
+/// The open ends at main, and the line "now" at the height `now`.
+priv fn ahead(mut v: ui.View<Msg>, s: State, now: f32, fall_to: f32, w: f32, lanes_room: f32, m: Motion) {
+    if now < -12.0 { return }
+    let ups: Vec<f32> = []
+    for i in 0..s.waits.len() { ups.push(v.spring("up-${s.list}-${s.waits[i].branch}", s.ahead_at(i), ui.motion.REFLOW)) }
+    let trunk = lane_x(s, 0)
+    let size = ui.Size { w: lanes_room, h: now + 12.0 }
+    v.row("ends", ui.Box { w: .Fixed(TIME_W + lanes_room), h: .Fixed(size.h), pad: ui.Insets { left: TIME_W } }) { mut v =>
+        v.canvas("lines", size) { mut c, _t =>
+            let march = March { on: true, t_ns: c.t_ns }
+            // Main goes on, but nobody knows yet what comes next.
+            let main = ui.canvas.StrokeStyle { ink: branch_color(s, flow.MAIN).with_alpha(0.4), width: 2.0 }
+            if now > 0.0 { c.line(ui.canvas.Pt.new(trunk, now), ui.canvas.Pt.new(trunk, 0.0), ui.canvas.StrokeStyle { dash_period: DASH, dash_duty: 0.5, caps: ui.CAP_DASH, ..main }) }
+            for i in 0..s.waits.len() {
+                let one = s.waits[i]
+                if !one.ends { continue }
+                let y = now - ups[i]
+                let grown = if one.fresh { m.halo } else { 1.0 }
+                let st = ui.canvas.StrokeStyle { ink: line_color(s, m, one.branch), width: line_width(m, one.branch) }
+                // The color of the branch covers the gray dashes of main.
+                c.line(ui.canvas.Pt.new(trunk, y + 17.0), ui.canvas.Pt.new(trunk, y - 7.0), ui.canvas.StrokeStyle { ink: ground(), width: 4.0 })
+                elbow(mut c, ui.canvas.Pt.new(lane_x(s, one.lane), now), ui.canvas.Pt.new(trunk, y + 5.0), y + 16.0, st, march, part(grown, 0.0, 0.7))
+                if s.landing == .Some(one.branch) {
+                    let solid = ui.canvas.StrokeStyle { width: 3.0, ..st }
+                    elbow(mut c, ui.canvas.Pt.new(lane_x(s, one.lane), now), ui.canvas.Pt.new(trunk, y + 5.0), y + 16.0, solid, March {}, part(m.fill, 0.6, 0.98))
+                }
+                let shown = part(grown, 0.65, 0.9)
+                if shown <= 0.0 { continue }
+                circle(mut c, trunk, y, 5.0 * shown, st)
+                // The thin line shows which request this end is.
+                let thin = ui.canvas.StrokeStyle { ink: st.ink.with_alpha(if m.focus == .Some(one.branch) { 0.45 + 0.55 * m.open } else { 0.45 }), width: 1.5 }
+                let end = lanes_w(s) - 4.0
+                c.line(ui.canvas.Pt.new(trunk + 7.0, y), ui.canvas.Pt.new(end - 3.5, y), thin.sliced(0.0, part(grown, 0.7, 0.99)))
+                circle(mut c, end, y, 2.75, ui.canvas.StrokeStyle { ink: st.ink.with_alpha(0.7 * shown), width: 1.5 })
+            }
+        }
+    }
+    for i in 0..s.waits.len() {
+        let one = s.waits[i]
+        if !one.ends { continue }
+        let p = s.repo.pulls[one.pull].clone()
+        let left = TIME_W + lanes_room + 8.0
+        let room = std.num.max(w - left - 22.0, 60.0)
+        let shown = if one.fresh { part(m.halo, 0.6, 0.95) } else { 1.0 }
+        let quiet = if m.is_weak(one.branch) { 1.0 - 0.6 * m.open } else { 1.0 }
+        v.row("end-${one.branch}", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left, top: now - ups[i] - 8.5 } }) { mut v =>
+            let end = if s.landing == .Some(one.branch) { "goes into main" } else if p.status == .Accepted { "ready for main" } else if p.reviewer == flow.ME { "waits for you" } else { "waits for a review" }
+            line(mut v, "name", "#${p.number}  ${p.title}", std.num.min(room - 120.0, 380.0), ink().with_alpha(shown * quiet), 12.5, ui.FACE_MEDIUM)
+            label(mut v, "why", end, words(soft().with_alpha(shown * quiet), 12.0, ui.FACE_REGULAR))
+        }
+    }
+    v.col("now", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: TIME_W - 2.0, top: now - 0.5 } }) { mut v =>
+        v.rect("line", ui.Box { w: .Fixed(std.num.max(w - TIME_W - 18.0, 10.0)), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(status_ink(.Info).with_alpha(0.45)) }) })
+    }
+    v.col("tag", ui.Box { w: .Fixed(TIME_W), h: .Fill, pad: ui.Insets { left: 14.0, top: now - 8.0 } }) { mut v =>
+        label(mut v, "t", "now", words(status_ink(.Info), 11.5, ui.FACE_SEMIBOLD))
+    }
+    if m.falling is .Some(i) { falls(mut v, s, i, now, fall_to, lanes_room, m) }
+    if s.map.rows.len() == 0 { return }
+    // All dots flash together when something new comes.
+    let flash = 1.0 - m.halo
+    let glow = 7.0 + 4.0 * flash
+    // A dot on "now": here, the work goes on.
+    for l in s.map.rows[0].lines {
+        if !l.up || l.branch == flow.MAIN || s.map.merged[l.branch] || s.map.closed[l.branch] || s.dashed_from(l.branch) is .Some(_) { continue }
+        let x = TIME_W + lane_x(s, l.lane)
+        let color = line_color(s, m, l.branch)
+        v.col("glow-${l.branch}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x - glow, top: now - glow } }) { mut v =>
+            v.rect("c", ui.Box { w: .Fixed(glow * 2.0), h: .Fixed(glow * 2.0), style: v.style(ui.Style { bg: .Some(color.with_alpha(0.2 + 0.25 * flash)), radius: glow }) })
+        }
+        v.col("dot-${l.branch}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x - 3.5, top: now - 3.5 } }) { mut v =>
+            v.rect("c", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(color), radius: 3.5 }) })
+        }
+    }
+}
+
+/// The point of row `i` on its way down from its open end.
+priv fn falls(mut v: ui.View<Msg>, s: State, i: u64, now: f32, to: f32, lanes_room: f32, m: Motion) {
+    let .Some(f) = s.fall else { return }
+    let y = now - f.from + (to - now + f.from) * m.fall
+    let lane = s.map.rows[i].lane
+    let trunk = lane_x(s, 0)
+    let size = ui.Size { w: lanes_room, h: std.num.max(now, to) + 14.0 }
+    v.row("falls", ui.Box { w: .Fixed(TIME_W + lanes_room), h: .Fixed(size.h), pad: ui.Insets { left: TIME_W } }) { mut v =>
+        v.canvas_static("c", size) { mut c =>
+            let st = ui.canvas.StrokeStyle { ink: line_color(s, m, f.branch), width: line_width(m, f.branch) }
+            let own = lane_x(s, lane)
+            if f.merge {
+                if y + 14.0 < now { elbow(mut c, ui.canvas.Pt.new(own, now), ui.canvas.Pt.new(trunk, y), std.num.min(y + 16.0, now), st, March {}, 1.0) }
+                circle(mut c, trunk, y, 4.5, ui.canvas.StrokeStyle { ink: line_color(s, m, flow.MAIN), width: 9.0 })
+                check_mark(mut c, trunk - 9.0, y - 9.0)
+            } else {
+                if y < now { c.line(ui.canvas.Pt.new(own, now), ui.canvas.Pt.new(own, y + 5.0), st) }
+                circle(mut c, own, y, 2.0, ui.canvas.StrokeStyle { ink: ground(), width: 4.0 })
+                circle(mut c, own, y, 4.0, st)
+            }
+        }
+    }
+}
+
+priv fn check_mark(mut c: ui.canvas.Ctx, x: f32, y: f32) {
+    let st = ui.canvas.StrokeStyle { ink: ground(), width: 2.0, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x + 5.2, y + 9.4), ui.canvas.Pt.new(x + 8.0, y + 12.2), st)
+    c.line(ui.canvas.Pt.new(x + 8.0, y + 12.2), ui.canvas.Pt.new(x + 12.9, y + 6.4), st)
+}

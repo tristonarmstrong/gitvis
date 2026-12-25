@@ -1,0 +1,218 @@
+/// Loads a repository with one GraphQL request. `gh` keeps the login, so GitVis never sees a token.
+namespace github
+
+priv const SECOND: u64 = 1_000_000_000
+/// The most files of a pull request, and the most lines of a file.
+priv const MOST_FILES: u64 = 30
+pub const MOST_LINES: u64 = 150
+
+pub enum Error {
+    /// The words are for the user.
+    Failed(str)
+}
+
+pub fn Error.words(e: Error) -> str { match e { .Failed(w) => w.clone() } }
+
+priv const QUERY: str = """
+query($$owner:String!,$$name:String!,$$pulls:Int!,$$commits:Int!){
+ viewer{login}
+ repository(owner:$$owner,name:$$name){
+  nameWithOwner
+  open:pullRequests(states:OPEN){totalCount}
+  defaultBranchRef{name target{... on Commit{history(first:$$commits){nodes{oid messageHeadline committedDate author{name user{login}} associatedPullRequests(first:1){nodes{number}}}}}}}
+  pullRequests(first:$$pulls,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
+   id number title bodyText isDraft state createdAt headRefName additions deletions changedFiles
+   author{__typename login}
+   reviewRequests(first:10){nodes{requestedReviewer{... on User{login}}}}
+   commits(last:1){nodes{commit{statusCheckRollup{contexts(first:20){nodes{__typename ... on CheckRun{name conclusion status} ... on StatusContext{context state}}}}}}}
+   timelineItems(last:30,itemTypes:[PULL_REQUEST_COMMIT,HEAD_REF_FORCE_PUSHED_EVENT,PULL_REQUEST_REVIEW,CLOSED_EVENT,MERGED_EVENT]){nodes{
+    __typename
+    ... on PullRequestCommit{id commit{messageHeadline committedDate author{name user{login}}}}
+    ... on HeadRefForcePushedEvent{id createdAt actor{login}}
+    ... on PullRequestReview{id createdAt state bodyText author{__typename login}}
+    ... on ClosedEvent{id createdAt actor{login}}
+    ... on MergedEvent{id createdAt actor{login}}
+   }}
+  }}
+ }}
+"""
+
+/// True for a name such as `owner/name`.
+pub fn is_name(s: str) -> bool {
+    let parts = s.split("/")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" || s.starts_with("-") || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn gh(move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("gh")
+    cmd.args = move args
+    cmd.timeout_ns = 30 * SECOND
+    try {
+        let got = std.sys.run_bytes(cmd, 0)?
+        let std.sys.BytesOutput { status, stdout, stderr, .. } = move got
+        if status != .Code(0) {
+            let why = std.bytes.to_str(stderr.view_of()) ?? ""
+            fail .Failed(if why.contains("auth login") { "Log in first: gh auth login" } else { "GitHub gave no answer: ${why.trim()}" })
+        }
+        move stdout
+    } catch {
+        std.sys.IoError { .. } => fail .Failed("Cannot run gh, or it took too long.")
+        other => fail other
+    }
+}
+
+/// Loads the newest `pulls` pull requests and `commits` commits of main.
+pub fn load(repo: str, pulls: u64, commits: u64) -> flow.Load needs { std.sys.Process } fails { Error } {
+    let parts = repo.split("/")
+    let out = gh(["api", "graphql", "-f", "query=$QUERY", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-F", "pulls=$pulls", "-F", "commits=$commits"])?
+    parse(out.view_of()) catch { std.json.Bad { .. } => fail .Failed("GitHub gave an answer that GitVis cannot read.") }
+}
+
+/// Loads the changed files of a pull request.
+pub fn files(repo: str, number: u64) -> Vec<flow.File> needs { std.sys.Process } fails { Error } {
+    let out = gh(["api", "repos/$repo/pulls/$number/files?per_page=$MOST_FILES"])?
+    parse_files(out.view_of()) catch { std.json.Bad { .. } => fail .Failed("GitHub gave files that GitVis cannot read.") }
+}
+
+/// Shows a pull request in the browser.
+pub fn browse(repo: str, number: u64) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("xdg-open")
+    cmd.args = ["https://github.com/$repo/pull/$number"]
+    cmd.timeout_ns = 10 * SECOND
+    try { let _ = std.sys.run_bytes(cmd, 0)? } catch { std.sys.IoError { .. } => fail .Failed("Cannot open the browser.") }
+}
+
+priv fn seconds(s: str) -> i64 {
+    let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return 0 }
+    t.ns / 1_000_000_000
+}
+
+/// The login in a field such as `author`. A deleted account has none.
+priv fn login(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(who) { who.str_or("login", "ghost")? } else { "ghost" }
+}
+
+/// The login of a commit author, or the name if there is no account.
+priv fn commit_author(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(a) = c.opt_field("author")? else { return "ghost" }
+    if a.opt_field("user")? is .Some(u) { return u.str_or("login", "ghost")? }
+    a.str_or("name", "ghost")?
+}
+
+priv fn cut(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" } }
+
+pub fn parse(json: [u8]) -> flow.Load fails { std.json.Bad } {
+    let data = std.json.Cursor.new(json).field("data")?
+    let repo = data.field("repository")?
+    let main = repo.field("defaultBranchRef")?
+    let out = flow.Load {
+        name: repo.field("nameWithOwner")?.as_str()?, main: main.field("name")?.as_str()?
+        me: login(data, "viewer")?, open: repo.field("open")?.field("totalCount")?.as_u64()?
+    }
+    let commits = main.field("target")?.field("history")?.field("nodes")?
+    while commits.next_elem()? is .Some(c) {
+        let pulls = c.field("associatedPullRequests")?.field("nodes")?
+        let pull: u64 = if pulls.next_elem()? is .Some(p) { p.field("number")?.as_u64()? } else { 0 }
+        out.commits.push(flow.LiveCommit { id: c.field("oid")?.as_str()?, pull, who: commit_author(c)?, text: c.field("messageHeadline")?.as_str()?, at_s: seconds(c.field("committedDate")?.as_str()?) })
+    }
+    let pulls = repo.field("pullRequests")?.field("nodes")?
+    while pulls.next_elem()? is .Some(p) { out.pulls.push(parse_pull(p, out.me)?) }
+    out
+}
+
+priv fn parse_pull(p: std.json.Cursor, me: str) -> flow.LivePull fails { std.json.Bad } {
+    let author = login(p, "author")?
+    let bot = if p.opt_field("author")? is .Some(a) { a.str_or("__typename", "")? == "Bot" } else { false }
+    let out = flow.LivePull {
+        number: p.field("number")?.as_u64()?, title: p.field("title")?.as_str()?, body: cut(p.str_or("bodyText", "")?, 3000)
+        branch: p.field("headRefName")?.as_str()?, author: author.clone(), bot
+        add: p.field("additions")?.as_u64()?, del: p.field("deletions")?.as_u64()?, file_count: p.field("changedFiles")?.as_u64()?
+    }
+    let asked = p.field("reviewRequests")?.field("nodes")?
+    while asked.next_elem()? is .Some(a) {
+        if a.opt_field("requestedReviewer")? is .Some(who) {
+            let name = who.str_or("login", "")?
+            if out.reviewer == "" || name == me { out.reviewer = name }
+        }
+    }
+    let state = p.field("state")?.as_str()?
+    let open = state == "OPEN"
+    out.news.push(flow.News { id: p.field("id")?.as_str()?, what: .Open, who: author.clone(), at_s: seconds(p.field("createdAt")?.as_str()?) })
+    if open && p.bool_or("isDraft", false)? { out.status = .Draft }
+    let ended = false
+    let items = p.field("timelineItems")?.field("nodes")?
+    while items.next_elem()? is .Some(t) {
+        // After the end of a pull request, its line has no more events.
+        if ended { break }
+        let id = t.str_or("id", "")?
+        let kind = t.field("__typename")?.as_str()?
+        if kind == "PullRequestCommit" {
+            let c = t.field("commit")?
+            out.news.push(flow.News { id, what: .Push { commits: 1 }, who: commit_author(c)?, text: c.field("messageHeadline")?.as_str()?, at_s: seconds(c.field("committedDate")?.as_str()?) })
+            // As in the sample, new code needs a new review.
+            if out.status == .SentBack { out.status = .Review }
+            continue
+        }
+        let at_s = seconds(t.field("createdAt")?.as_str()?)
+        if kind == "PullRequestReview" {
+            let who = login(t, "author")?
+            let text = cut(t.str_or("bodyText", "")?, 1000)
+            let word = t.field("state")?.as_str()?
+            let what: flow.What = if word == "APPROVED" { .Accept } else if word == "CHANGES_REQUESTED" { .SendBack } else { .Comment }
+            // The comments of bots hide the work of people.
+            if what == .Comment && t.opt_field("author")? is .Some(a) && a.str_or("__typename", "")? == "Bot" { continue }
+            if out.reviewer == "" && what != .Comment { out.reviewer = who.clone() }
+            if out.status != .Draft && what == .Accept { out.status = .Accepted }
+            if out.status != .Draft && what == .SendBack {
+                out.status = .SentBack
+                out.note = text.clone()
+            }
+            out.news.push(flow.News { id, what, who, text, at_s })
+        } else if kind == "HeadRefForcePushedEvent" {
+            out.news.push(flow.News { id, what: .Rewrite, who: login(t, "actor")?, at_s })
+        } else if kind == "MergedEvent" {
+            out.news.push(flow.News { id, what: .Merge, who: login(t, "actor")?, at_s })
+            ended = true
+        } else if kind == "ClosedEvent" && state == "CLOSED" {
+            out.news.push(flow.News { id, what: .Close, who: login(t, "actor")?, at_s })
+            ended = true
+        }
+    }
+    if state == "MERGED" { out.status = .Merged }
+    if state == "CLOSED" { out.status = .Closed }
+    let last = p.field("commits")?.field("nodes")?
+    if last.next_elem()? is .Some(c) && c.field("commit")?.opt_field("statusCheckRollup")? is .Some(roll) {
+        let list = roll.field("contexts")?.field("nodes")?
+        while list.next_elem()? is .Some(one) { out.checks.push(parse_check(one)?) }
+    }
+    out
+}
+
+priv fn parse_check(c: std.json.Cursor) -> flow.Check fails { std.json.Bad } {
+    let run = c.field("__typename")?.as_str()? == "CheckRun"
+    let name = c.field(if run { "name" } else { "context" })?.as_str()?
+    let word = if run { c.str_or("conclusion", "")? } else { c.str_or("state", "")? }
+    let state: flow.CheckState = match word {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => .Passed
+        "" | "PENDING" | "EXPECTED" => .Running
+        _ => .Failed
+    }
+    flow.Check { name, state }
+}
+
+pub fn parse_files(json: [u8]) -> Vec<flow.File> fails { std.json.Bad } {
+    let out: Vec<flow.File> = []
+    let list = std.json.Cursor.new(json)
+    while list.next_elem()? is .Some(f) {
+        // A binary or very large file has no patch.
+        let lines = flow.parse_patch(f.str_or("patch", "")?, MOST_LINES)
+        out.push(flow.File { path: f.field("filename")?.as_str()?, lines: move lines, counts: .Some((f.field("additions")?.as_u64()?, f.field("deletions")?.as_u64()?)) })
+    }
+    out
+}

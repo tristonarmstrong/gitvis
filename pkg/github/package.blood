@@ -1,0 +1,6 @@
+/// Reads a repository from GitHub through the `gh` program. It changes nothing there.
+Package {
+    name: "github"
+    caps: [.Process]
+    deps: [Dep { name: "flow" }]
+}

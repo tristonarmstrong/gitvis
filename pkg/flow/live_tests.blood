@@ -1,0 +1,45 @@
+namespace flow
+
+priv fn news(id: str, what: What, at_s: i64) -> News { News { id: id.clone(), what, who: "ana", text: "x", at_s } }
+
+priv fn load(status: Status, state: CheckState, move list: Vec<News>) -> Load {
+    Load {
+        name: "a/b", main: "trunk", me: "me"
+        pulls: [LivePull { number: 7, title: "T", branch: "fix", author: "ana", status, checks: [Check { name: "ci", state }], news: move list }]
+        commits: [LiveCommit { id: "c1", who: "bo", text: "Direct", at_s: 60 }]
+    }
+}
+
+test "a second load adds only what is new" {
+    let r = live("a/b")
+    r.take(load(.Review, .Running, [news("p1", .Push { commits: 1 }, 120), news("o7", .Open, 180)]), 600)
+    assert r.events.len() == 3 && r.now == 10 && r.branches[MAIN].name == "trunk"
+    r.take(load(.Merged, .Passed, [news("p1", .Push { commits: 1 }, 120), news("o7", .Open, 180), news("m", .Merge, 660)]), 700)
+    // The checks ended, and the merge came.
+    assert r.events.len() == 5 && r.events[3].what == .Merge && r.events[4].what == .Check { ok: true }
+    assert r.pulls.len() == 1 && r.pulls[0].status == .Merged
+}
+
+test "a merge and its commit on main are one event" {
+    let r = live("a/b")
+    let l = load(.Merged, .Passed, [news("p1", .Push { commits: 1 }, 120), news("m", .Merge, 200)])
+    l.commits.push(LiveCommit { id: "c2", pull: 7, who: "ana", text: "T (#7)", at_s: 200 })
+    r.take(l, 600)
+    assert r.events.len() == 3
+}
+
+test "the first event of a real branch leaves main, and a closed one ends" {
+    let r = live("a/b")
+    r.take(load(.Closed, .Passed, [news("p1", .Push { commits: 1 }, 120), news("o7", .Open, 180), news("x", .Close, 240)]), 600)
+    let m = layout(r, r.events.len(), false)
+    assert m.rows[2].bend == .Out && m.rows[0].bend == .None
+    for l in m.rows[0].lines { if l.branch == 1 { assert !l.up && l.down } }
+    assert m.card_top(0) is .None
+}
+
+test "a patch keeps the line numbers of both sides" {
+    let d = parse_patch("@@ -10,2 +12,3 @@ fn x\n a\n-b\n+c\n+d\n@@ -30 +33 @@\n e", 99)
+    assert d.len() == 6 && d[0].number == 12 && d[1].number == 11 && d[2].number == 13 && d[3].number == 14
+    assert d[4].text == "⋯" && d[5].number == 33
+    assert parse_patch("@@ -1 +1 @@\n a\n b", 1).len() == 1
+}

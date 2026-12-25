@@ -1,0 +1,11 @@
+/// `audio` declares `.Fs` for its WAV functions. This package does not use them.
+/// The sounds of GitVis. `cues.blood` makes them, and `speaker.blood` plays them.
+Package {
+    name: "sound"
+    caps: [.Fs]
+    deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }, Dep { name: "audio.sfx", source: .Blood, caps: [.Fs] }]
+    ffi: .Some { value: Ffi {
+        symbols: ["gitvis_sound_*"]
+        linux: Link { c_sources: ["c/speaker.c"], c_flags: ["-std=c23", "-O2"], libs: ["m"] }
+    } }
+}

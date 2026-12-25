@@ -1,0 +1,267 @@
+/// A repository as a list of events. The state of each pull request comes only from the events.
+namespace flow
+
+/// The index of the user in `Repo.people`.
+pub const ME: u64 = 0
+/// The index of the main branch in `Repo.branches`.
+pub const MAIN: u64 = 0
+
+pub struct Person {
+    pub name: str
+    pub initials: str
+    /// This person was active in the last 15 minutes.
+    pub recent: bool = false
+}
+
+pub struct Branch {
+    pub name: str
+    pub bot: bool = false
+}
+
+/// What happened. The text of an event is a commit message, a note or the name of a check.
+@derive(Copy, Eq) pub enum What {
+    Start
+    Push { commits: u64 }
+    Open
+    Accept
+    SendBack
+    AskAgain
+    Merge
+    /// The end of a pull request without a merge.
+    Close
+    Comment
+    /// A force push.
+    Rewrite
+    Check { ok: bool }
+}
+
+pub struct Event {
+    pub what: What
+    pub who: u64
+    pub branch: u64
+    pub text: str = ""
+    /// Minutes on the clock of the repository. This is the time of the push, not of the commit.
+    pub at: i64 = 0
+}
+
+@derive(Copy, Eq) pub enum Status { Draft, Review, SentBack, Accepted, Merged, Closed }
+
+@derive(Copy, Eq) pub enum CheckState { Running, Passed, Failed }
+
+pub struct Check { pub name: str, pub state: CheckState = .Running }
+
+@derive(Copy, Eq) pub enum LineKind { Same, Added, Removed }
+
+pub struct DiffLine {
+    pub kind: LineKind
+    /// The line number in the new file, or in the old file for a removed line.
+    pub number: u64
+    pub text: str
+}
+
+pub struct File {
+    pub path: str
+    pub lines: Vec<DiffLine>
+    /// The added and removed lines, if `lines` does not have all of them.
+    pub counts: Option<(u64, u64)> = .None
+}
+
+pub struct Pull {
+    pub number: u64
+    pub title: str
+    pub body: str
+    pub branch: u64
+    pub author: u64
+    pub reviewer: u64
+    pub status: Status = .Draft
+    /// The reason of the last person who sent it back.
+    pub note: str = ""
+    pub checks: Vec<Check> = []
+    pub files: Vec<File> = []
+    /// The added lines, the removed lines and the files, if `files` does not have all of them.
+    pub counts: Option<(u64, u64, u64)> = .None
+}
+
+pub struct Repo {
+    pub name: str = ""
+    pub people: Vec<Person> = []
+    pub branches: Vec<Branch> = []
+    pub pulls: Vec<Pull> = []
+    pub events: Vec<Event> = []
+    pub now: i64 = 0
+    /// A real repository. Its state comes from the server, and GitVis changes nothing there.
+    pub live: bool = false
+    /// The number of open pull requests on the server.
+    pub open: u64 = 0
+    /// The ids of all real events that are here.
+    pub known: Set<str> = Set.new()
+}
+
+/// The pull request of a branch, as an index.
+pub fn Repo.pull_of(r: Repo, branch: u64) -> Option<u64> {
+    for i in 0..r.pulls.len() {
+        if r.pulls[i].branch == branch { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds an event and updates its pull request. False means that the event cannot happen now.
+pub fn Repo.record(mut r: Repo, move e: Event) -> bool {
+    if r.live || e.branch >= r.branches.len() || e.who >= r.people.len() { return false }
+    if r.pull_of(e.branch) is .Some(i) {
+        let was = r.pulls[i].status
+        if was == .Merged || was == .Closed { return false }
+        let next = match e.what {
+            .Open => {
+                if was != .Draft { return false }
+                Status.Review
+            }
+            .Accept => {
+                if was != .Review { return false }
+                Status.Accepted
+            }
+            .SendBack => {
+                if was != .Review || e.text.trim() == "" { return false }
+                r.pulls[i].note = e.text.trim().clone()
+                Status.SentBack
+            }
+            .AskAgain => {
+                if was != .SentBack { return false }
+                Status.Review
+            }
+            .Merge => {
+                if was != .Accepted || r.pulls[i].checks_state() != .Passed { return false }
+                Status.Merged
+            }
+            // New code needs a new review.
+            .Push { .. } | .Rewrite => {
+                if was == .Draft { was } else {
+                    for c in mut r.pulls[i].checks { c.state = .Running }
+                    Status.Review
+                }
+            }
+            .Start | .Comment => was
+            .Close => Status.Closed
+            .Check { ok } => {
+                for c in mut r.pulls[i].checks {
+                    if c.name == e.text { c.state = if ok { .Passed } else { .Failed } }
+                }
+                was
+            }
+        }
+        r.pulls[i].status = next
+    }
+    if e.at > r.now { r.now = e.at }
+    r.events.push(move e)
+    true
+}
+
+/// Records something that the user does now.
+pub fn Repo.act(mut r: Repo, pull: u64, what: What, text: str) -> bool {
+    let e = Event { what, who: ME, branch: r.pulls[pull].branch, text: text.clone(), at: r.now }
+    r.record(move e)
+}
+
+/// One failed check fails all. A pull request without checks passes.
+pub fn Pull.checks_state(p: Pull) -> CheckState {
+    let out: CheckState = .Passed
+    for c in p.checks {
+        if c.state == .Failed { return .Failed }
+        if c.state == .Running { out = .Running }
+    }
+    out
+}
+
+/// The number of added and removed lines.
+pub fn File.size(f: File) -> (u64, u64) {
+    if f.counts is .Some(c) { return c }
+    let (add, del): (u64, u64) = (0, 0)
+    for l in f.lines {
+        if l.kind == .Added { add += 1 }
+        if l.kind == .Removed { del += 1 }
+    }
+    (add, del)
+}
+
+pub fn Pull.size(p: Pull) -> (u64, u64) {
+    if p.counts is .Some(c) { return (c.0, c.1) }
+    let (add, del): (u64, u64) = (0, 0)
+    for f in p.files {
+        let (a, d) = f.size()
+        add += a
+        del += d
+    }
+    (add, del)
+}
+
+/// Reads the lines of one diff part. The first character of each line is `+`, `-` or a space.
+pub fn parse_diff(start: u64, text: [str]) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let (old, new) = (start, start)
+    for l in text {
+        let rest = if l.len() > 0 { l[1..l.len()].clone() } else { "" }
+        if l.starts_with("+") {
+            out.push(DiffLine { kind: .Added, number: new, text: rest })
+            new += 1
+        } else if l.starts_with("-") {
+            out.push(DiffLine { kind: .Removed, number: old, text: rest })
+            old += 1
+        } else {
+            out.push(DiffLine { kind: .Same, number: new, text: rest })
+            old += 1
+            new += 1
+        }
+    }
+    out
+}
+
+/// Why a pull request waits for the user.
+@derive(Copy, Eq) pub enum Why { Review, SentBack, ChecksFailed, ReadyToMerge }
+
+@derive(Copy, Eq) pub struct Need { pub pull: u64, pub why: Why }
+
+/// What the user must do, in the order of the pull requests.
+pub fn Repo.needs(r: Repo) -> Vec<Need> {
+    let out: Vec<Need> = []
+    for i in 0..r.pulls.len() {
+        let open = r.pulls[i].status != .Draft && r.pulls[i].status != .Merged && r.pulls[i].status != .Closed
+        let mine = r.pulls[i].author == ME
+        let status = r.pulls[i].status
+        let checks = r.pulls[i].checks_state()
+        if !open { continue }
+        if !mine && r.pulls[i].reviewer == ME && status == .Review { out.push(Need { pull: i, why: .Review }) }
+        else if mine && status == .SentBack { out.push(Need { pull: i, why: .SentBack }) }
+        else if mine && checks == .Failed { out.push(Need { pull: i, why: .ChecksFailed }) }
+        else if mine && status == .Accepted && checks == .Passed { out.push(Need { pull: i, why: .ReadyToMerge }) }
+    }
+    out
+}
+
+/// What the user can do in the view of a pull request.
+@derive(Copy, Eq) pub enum Step {
+    Decide
+    Merge
+    AskAgain
+    WaitReview
+    WaitFix
+    WaitChecks
+    Done
+}
+
+pub fn Pull.step(p: Pull) -> Step {
+    match p.status {
+        .Draft | .Review => if p.author == ME { .WaitReview } else { .Decide }
+        .SentBack => if p.author == ME { .AskAgain } else { .WaitFix }
+        .Accepted => if p.checks_state() == .Passed { .Merge } else { .WaitChecks }
+        .Merged | .Closed => .Done
+    }
+}
+
+/// A short time such as `12m`, `3h` or `2d`.
+pub fn ago(now: i64, at: i64) -> str {
+    let m = now - at
+    if m < 1 { "now" }
+    else if m < 60 { "${m}m" }
+    else if m < 1440 { "${m / 60}h" }
+    else { "${m / 1440}d" }
+}

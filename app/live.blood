@@ -1,0 +1,133 @@
+/// A real repository in the window. A worker talks to GitHub, so the window never waits.
+namespace gitvis
+
+/// The time between two loads.
+priv const PAUSE_NS: u64 = 15_000_000_000
+/// The first load is large. The next ones need only what changed in the last seconds.
+priv const FIRST_PULLS: u64 = 40
+priv const NEXT_PULLS: u64 = 12
+
+@derive(Copy, Eq) pub enum Job {
+    Files { number: u64 }
+    Browse { number: u64 }
+}
+
+pub enum Answer {
+    Loaded { load: flow.Load }
+    Files { number: u64, files: Vec<flow.File> }
+    Failed { why: str }
+}
+
+/// Loads again and again until the channel closes. The jobs of the window come first.
+priv fn work(repo: str, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) needs { std.sys.Process, std.sys.Clock } {
+    let good: u64 = 0
+    let next: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            // After a long pause, the small load can miss something.
+            let full = good == 0 || now - good > PAUSE_NS * 8
+            let count = if full { FIRST_PULLS } else { NEXT_PULLS }
+            let got = try github.load(repo, count, count)
+            match move got {
+                .Ok(load) => {
+                    good = std.sys.Clock.now()
+                    let _ = answers.send(.Loaded { load: move load })
+                }
+                .Err(e) => { let _ = answers.send(.Failed { why: e.words() }) }
+            }
+            next = std.sys.Clock.now() + PAUSE_NS
+        }
+        let now = std.sys.Clock.now()
+        let job = jobs.recv_timeout(if next > now { next - now } else { 1 })
+        match move job {
+            .Ok(.Files { number }) => {
+                let got = try github.files(repo, number)
+                match move got {
+                    .Ok(files) => { let _ = answers.send(.Files { number, files: move files }) }
+                    .Err(e) => { let _ = answers.send(.Failed { why: e.words() }) }
+                }
+            }
+            .Ok(.Browse { number }) => {
+                let shown = try github.browse(repo, number)
+                if shown is .Err(e) { let _ = answers.send(.Failed { why: e.words() }) }
+            }
+            .Err(_) => { if jobs.is_closed() { return } }
+        }
+    }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Takes an answer of the worker into the state.
+fn State.hear(mut s: State, move a: Answer, now_s: i64) {
+    match move a {
+        .Loaded { load } => {
+            let first = s.repo.events.len() == 0
+            let before = s.repo.needs()
+            let old = s.repo.events.len()
+            s.repo.take(load, now_s)
+            s.notice = ""
+            if first {
+                s.shown = s.repo.events.len()
+                s.fresh = s.shown
+                s.list += 1
+                s.arrange(false)
+                s.glide = false
+                return
+            }
+            // One load can have many events. More than two sounds together are noise.
+            for i in old..std.num.min(s.repo.events.len(), old + 2) { s.cues.push(event_cue(s.repo.events[i])) }
+            for n in s.repo.needs() { if !before.contains(n) { s.cues = [.NeedsYou] } }
+            s.arrange(s.scroll == 0.0)
+            if s.open is .Some(p) { s.ask_files(p) }
+        }
+        .Files { number, files } => {
+            if s.repo.find(number) is .Some(i) { s.repo.pulls[i].files = move files }
+        }
+        .Failed { why } => s.notice = why
+    }
+}
+
+/// Orders the files of a pull request if they are not here.
+fn State.ask_files(mut s: State, pull: u64) {
+    if s.repo.live && s.repo.pulls[pull].files.len() == 0 { s.jobs.push(.Files { number: s.repo.pulls[pull].number }) }
+}
+
+/// The window of a real repository.
+priv fn run_live(repo: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let out: u8 = 0
+    scope {
+        let worker = fork { work(repo, jobs, answers) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        let s = live_state(repo)
+        // The worker cannot wake the window, so the window looks for answers four times a second.
+        r.set_idle_wait_ms(250)
+        while turn(mut r, mut s, true) {
+            if r.has_open_error(ui.app.MAIN) {
+                std.sys.Stdio.eprintln("gitvis: cannot open a window")
+                out = 2
+                break
+            }
+            loop {
+                let got = answers.try_recv()
+                match move got {
+                    .Ok(a) => {
+                        s.hear(move a, unix_now())
+                        r.invalidate_all()
+                    }
+                    .Err(_) => break
+                }
+            }
+            for j in std.mem.replace(mut s.jobs, []) { let _ = jobs.send(j) }
+        }
+        r.close()
+        std.sync.Channel.close(jobs)
+        worker.join_ok()
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    out
+}

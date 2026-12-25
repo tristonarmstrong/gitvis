@@ -1,0 +1,142 @@
+/// The view of one pull request: the text, the checks, the files and the decision.
+namespace gitvis
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str) { ui.kit.section_heading(mut v, key, text, THEME) }
+
+priv fn paragraph(mut v: ui.View<Msg>, key: str, text: str, w: f32, c: ui.Color) {
+    v.text_box(key, text, .Fixed(w), .Hug, v.style(ui.Style { animate: true, ..words(c, 13.0, ui.FACE_REGULAR) }))
+}
+
+priv fn checks_list(mut v: ui.View<Msg>, p: flow.Pull) {
+    v.col("checks", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { animate: true }) }) { mut v =>
+        heading(mut v, "h", "Checks")
+        for i in 0..p.checks.len() {
+            let (word, tone): (str, ui.kit.BadgeTone) = match p.checks[i].state {
+                .Passed => ("Passed", .Ok)
+                .Failed => ("Failed", .Danger)
+                .Running => ("Running", .Warn)
+            }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "name", p.checks[i].name, words(ink(), 13.0, ui.FACE_REGULAR))
+                ui.kit.badge(mut v, "word", word, tone, THEME)
+            }
+        }
+    }
+}
+
+priv fn diff(mut v: ui.View<Msg>, f: flow.File, w: f32) {
+    v.col("diff", ui.Box { w: .Fixed(w), h: .Hug, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+        for i in 0..f.lines.len() {
+            let (bg, sign, ink): (ui.Color, str, ui.Color) = match f.lines[i].kind {
+                .Same => (paper(), " ", soft())
+                .Added => (ui.Color.over_srgb(paper(), status_ink(.Ok), 0.1), "+", status_ink(.Ok))
+                .Removed => (ui.Color.over_srgb(paper(), status_ink(.Danger), 0.1), "-", status_ink(.Danger))
+            }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(8.0, 2.0) }) }) { mut v =>
+                v.text_box("n", "${f.lines[i].number}", .Fixed(28.0), .Fixed(17.0), v.style(words(soft(), 11.0, ui.FACE_MONO)))
+                v.text_box("s", sign, .Fixed(14.0), .Fixed(17.0), v.style(words(ink, 11.5, ui.FACE_MONO)))
+                v.text_box("t", if f.lines[i].text == "" { " " } else { f.lines[i].text.clone() }, .Fixed(w - 62.0), .Hug, v.style(words(ink, 11.5, ui.FACE_MONO)))
+            }
+        }
+    }
+}
+
+priv fn files_list(mut v: ui.View<Msg>, s: State, p: flow.Pull, w: f32) {
+    let (add, del) = p.size()
+    let count = if p.counts is .Some(c) { c.2 } else { p.files.len() }
+    v.col("files", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { animate: true }) }) { mut v =>
+        heading(mut v, "h", "$count changed ${if count == 1 { "file" } else { "files" }}   +$add −$del")
+        if p.files.len() == 0 && count > 0 { label(mut v, "wait", if s.notice == "" { "Loading the files…" } else { s.notice.clone() }, words(soft(), 12.5, ui.FACE_REGULAR)) }
+        for i in 0..p.files.len() {
+            let (a, d) = p.files[i].size()
+            let name = fit(mut v, "${p.files[i].path}   +$a −$d", w - 48.0, 13.0, ui.FACE_MEDIUM)
+            // The files below slide when a file opens or closes.
+            v.col("file-$i", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { animate: true }) }) { mut v =>
+                ui.kit.accordion(mut v, "part", name, s.file == .Some(i), THEME, .ShowFile { file: i }) { mut v => diff(mut v, p.files[i], w - 26.0) }
+            }
+        }
+    }
+}
+
+/// The decision. Accept and Merge are two different steps.
+priv fn foot(mut v: ui.View<Msg>, s: State, pull: u64, w: f32) {
+    let p = s.repo.pulls[pull].clone()
+    v.col("foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+        if s.writing && p.step() == .Decide {
+            label(mut v, "ask", "What must ${person(s, p.author)} change?", ui.Style { fade_enter: true, enter_dy: 10.0, ..words(ink(), 13.0, ui.FACE_MEDIUM) })
+            ui.kit.field(mut v, "field", "Write the reason", s.note, THEME) { move change => Msg.Note { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, .SendBack)
+            v.row("do", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.spacer("s", .Fill, .Fixed(1.0))
+                button(mut v, "no", "Cancel", .Ghost, .Escape)
+                button(mut v, "yes", "Send back", .Secondary, .SendBack)
+            }
+            return
+        }
+        let author = person(s, p.author)
+        let hint = match p.step() {
+            .Decide => if p.reviewer == flow.ME { "$author asked you for a review." } else { "$author asked ${person(s, p.reviewer)} for a review." }
+            .Merge => "Accepted, and all checks passed."
+            .AskAgain => "Push a correction, then ask again."
+            .WaitReview => "${person(s, p.reviewer)} has this now."
+            .WaitFix => "$author has this now."
+            .WaitChecks => "Accepted. All checks must pass before the merge."
+            .Done => if p.status == .Closed { "Closed without a merge." } else { "This is in ${main_name(s)}." }
+        }
+        if s.repo.live {
+            // GitVis only reads a real repository.
+            v.row("do", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "hint", "Read only", words(soft(), 12.5, ui.FACE_REGULAR))
+                v.spacer("s", .Fill, .Fixed(1.0))
+                button(mut v, "web", "Open on GitHub", .Secondary, .Browse { pull })
+            }
+            return
+        }
+        v.row("do", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, "hint-$hint", hint, ui.Style { fade_enter: true, ..words(soft(), 12.5, ui.FACE_REGULAR) })
+            v.spacer("s", .Fill, .Fixed(1.0))
+            match p.step() {
+                .Decide => {
+                    button(mut v, "back", "Send back", .Secondary, .StartSendBack { pull })
+                    yes_button(mut v, "accept", "Accept", .Accept { pull })
+                }
+                .Merge => yes_button(mut v, "merge", "Merge", .Merge { pull })
+                .AskAgain => yes_button(mut v, "again", "Ask again", .AskAgain { pull })
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn panel(mut v: ui.View<Msg>, s: State, pull: u64, full: f32) {
+    let w = full - 41.0
+    let p = s.repo.pulls[pull].clone()
+    ui.kit.divider_v(mut v, "edge", THEME)
+    v.col("panel", ui.Box { w: .Fixed(full - 1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 20.0, top: 12.0, right: 20.0, bottom: 14.0 } }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 10.0, align: .Center }) { mut v =>
+                branch_mark(mut v, "branch", s, p.branch, 160.0)
+                label(mut v, "to", "→ ${main_name(s)}", words(soft(), 12.0, ui.FACE_REGULAR))
+                status_badge(mut v, p)
+                v.spacer("s", .Fill, .Fixed(1.0))
+                button(mut v, "close", "Close", .Ghost, .Close)
+            }
+            v.text_box("title", "#${p.number}  ${p.title}", .Fixed(w), .Hug, v.style(words(ink(), 18.0, ui.FACE_SEMIBOLD)))
+            v.row("by", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                avatar(mut v, "a", s, p.author, 24.0, edge())
+                label(mut v, "at", asks(s, p, "asks"), words(soft(), 12.5, ui.FACE_REGULAR))
+            }
+        }
+        ui.kit.divider_h(mut v, "r1", THEME)
+        v.scroll("text-${p.number}", ui.Box { w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets.xy(20.0, 16.0), style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+            if p.status == .SentBack {
+                v.col("sent", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { fade_enter: true, enter_dy: -8.0 }) }) { mut v => ui.kit.callout(mut v, "note", .Warn, "Sent back", p.note, THEME) }
+            }
+            paragraph(mut v, "body", p.body, w, ink())
+            checks_list(mut v, p)
+            files_list(mut v, s, p, w)
+        }
+        ui.kit.divider_h(mut v, "r2", THEME)
+        foot(mut v, s, pull, w)
+    }
+}

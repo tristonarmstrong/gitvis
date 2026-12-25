@@ -1,0 +1,7 @@
+namespace sound
+
+/// Plays samples on the default audio device. Interleaved stereo, 48 kHz.
+pub extern service Speaker {
+    fn play(samples: [f32]) -> i32 = "gitvis_sound_play"
+    fn frames() -> u64 = "gitvis_sound_frames"
+}

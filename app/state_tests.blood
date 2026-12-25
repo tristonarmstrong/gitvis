@@ -1,0 +1,144 @@
+namespace gitvis
+
+priv fn send(mut s: State, move m: Msg) {
+    let c = ui.Cmds.new<Msg>()
+    handle(mut s, move m, mut c)
+}
+
+test "new events wait while the user reads older rows" {
+    let s = new_state(false)
+    let before = s.shown
+    s.scroll_to(200.0)
+    s.tick()
+    assert s.waiting() == 1 && s.shown == before && s.scroll == 200.0
+    send(mut s, .Top)
+    assert s.waiting() == 0 && s.scroll == 0.0
+    s.tick()
+    assert s.waiting() == 0 && s.shown == before + 2
+}
+
+test "send back needs a reason" {
+    let s = new_state(false)
+    send(mut s, .StartSendBack { pull: 1 })
+    send(mut s, .SendBack)
+    assert s.writing && s.repo.pulls[1].status == .Review
+    assert s.cues.contains(.Refused) && !s.cues.contains(.SendBack)
+    s.note = ui.TextField { value: "Add a test" }
+    send(mut s, .SendBack)
+    assert !s.writing && s.repo.pulls[1].status == .SentBack
+    assert s.cues[s.cues.len() - 1] == .SendBack
+}
+
+test "accept and merge are two steps" {
+    let s = new_state(false)
+    send(mut s, .Accept { pull: 1 })
+    assert s.repo.pulls[1].status == .Accepted
+    send(mut s, .Merge { pull: 1 })
+    send(mut s, .Land)
+    assert s.repo.pulls[1].status == .Merged
+    assert s.map.card_top(1) is .None
+}
+
+test "undo takes back a decision and keeps the later events" {
+    let s = new_state(false)
+    send(mut s, .Accept { pull: 1 })
+    send(mut s, .Merge { pull: 1 })
+    send(mut s, .Land)
+    s.tick()
+    let n = s.repo.events.len()
+    send(mut s, .Undo)
+    assert s.repo.pulls[1].status == .Accepted && s.repo.events.len() == n - 1
+    assert s.back is .None && s.waiting() == 0
+    send(mut s, .Undo)
+    assert s.repo.pulls[1].status == .Accepted
+}
+
+test "an old time limit does not stop a new way back" {
+    let s = new_state(false)
+    send(mut s, .Accept { pull: 1 })
+    send(mut s, .Merge { pull: 1 })
+    send(mut s, .Land)
+    send(mut s, .Late { n: 1 })
+    assert s.back is .Some(_)
+    send(mut s, .Late { n: 2 })
+    assert s.back is .None
+}
+
+test "only a new need plays the sound for attention" {
+    let s = new_state(false)
+    // The third live event asks the user for a review.
+    for _i in 0..3 { s.tick() }
+    assert s.cues == [.Event { who: 4 }, .ChecksPassed, .NeedsYou]
+}
+
+test "a real repository only shows, and new events wait for the user" {
+    let s = live_state("a/b")
+    let push = flow.News { id: "p", what: .Push { commits: 1 }, who: "ana", at_s: 60 }
+    let open = flow.News { id: "o", what: .Open, who: "ana", at_s: 120 }
+    let pull = flow.LivePull { number: 7, title: "T", branch: "fix", author: "ana", reviewer: "me", file_count: 1, news: [push, open] }
+    let load = flow.Load { name: "a/b", main: "trunk", me: "me", pulls: [pull] }
+    s.hear(.Loaded { load: load.clone() }, 600)
+    assert s.waiting() == 0 && s.cues.len() == 0 && s.notice == "" && s.repo.needs().len() == 1
+    send(mut s, .Accept { pull: 0 })
+    assert s.repo.pulls[0].status == .Review && s.back is .None && s.cues == [.Refused]
+    send(mut s, .Go { pull: 0 })
+    assert s.jobs == [.Files { number: 7 }]
+    s.scroll = 1.0
+    load.pulls[0].news.push(flow.News { id: "q", what: .Push { commits: 1 }, who: "ana", at_s: 540 })
+    s.hear(.Loaded { load: move load }, 610)
+    assert s.waiting() == 1
+}
+
+test "a branch waits from its request until the merge" {
+    let s = new_state(false)
+    let branch = s.repo.pulls[1].branch
+    assert s.dashed_from(branch) is .Some(_)
+    let before = s.ahead_h()
+    send(mut s, .SendBack)
+    send(mut s, .Accept { pull: 1 })
+    assert s.dashed_from(branch) is .Some(_) && s.ahead_h() == before
+    send(mut s, .Merge { pull: 1 })
+    send(mut s, .Land)
+    assert s.dashed_from(branch) is .None && s.ahead_h() < before
+    for w in s.waits { assert w.branch != branch && !s.map.merged[w.branch] }
+}
+
+test "a branch that was sent back does not wait" {
+    let s = new_state(false)
+    let branch = s.repo.pulls[1].branch
+    send(mut s, .StartSendBack { pull: 1 })
+    s.note = ui.TextField { value: "Add a test" }
+    send(mut s, .SendBack)
+    assert s.dashed_from(branch) is .None
+}
+
+test "a click above now finds the request at that height" {
+    let s = new_state(false)
+    assert s.waits.len() == 2
+    for i in 0..2u64 { assert s.ahead_pull(s.ahead_at(i) + 4.0) == .Some(s.waits[i].pull) }
+    assert s.ahead_pull(2.0) is .None
+}
+
+test "a merge fills its line first, and then its point falls" {
+    let s = new_state(false)
+    send(mut s, .Accept { pull: 1 })
+    let shown = s.shown
+    send(mut s, .Merge { pull: 1 })
+    assert s.landing == .Some(s.repo.pulls[1].branch) && s.shown == shown
+    s.tick()
+    assert s.shown == shown
+    send(mut s, .Land)
+    assert s.landing is .None && s.waiting() == 0 && s.fall_row() is .Some(_)
+    send(mut s, .Undo)
+    assert s.fall is .None && s.repo.pulls[1].status == .Accepted
+}
+
+test "a view shows only the rows inside it, also while a card folds" {
+    let s = new_state(false)
+    let all = s.map.height()
+    let (a, b, y) = visible(s, Motion {}, 0.0, 100.0)
+    assert a == 0 && b >= 1 && b <= 2 && y == 0.0
+    let n = s.map.rows.len()
+    let (c, d, top) = visible(s, Motion { fold_row: 0, fold: 84.0 }, all + 74.0, 100.0)
+    assert c == n - 1 && d == n && top < all + 84.0
+}

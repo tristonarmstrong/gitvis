@@ -1,0 +1,173 @@
+/// A real repository. Each load has the latest state, and only the new parts become events.
+namespace flow
+
+/// One thing that happened in a real repository.
+pub struct News {
+    /// The same thing has the same id in each load.
+    pub id: str
+    pub what: What
+    pub who: str
+    pub text: str = ""
+    /// Unix time in seconds.
+    pub at_s: i64
+}
+
+pub struct LivePull {
+    pub number: u64
+    pub title: str
+    pub body: str = ""
+    pub branch: str
+    pub author: str
+    /// Empty if nobody has the review.
+    pub reviewer: str = ""
+    pub bot: bool = false
+    pub status: Status = .Review
+    pub note: str = ""
+    pub add: u64 = 0
+    pub del: u64 = 0
+    pub file_count: u64 = 0
+    pub checks: Vec<Check> = []
+    pub news: Vec<News> = []
+}
+
+/// A commit on the main branch. `pull` is 0 if it came without a pull request.
+pub struct LiveCommit { pub id: str, pub pull: u64 = 0, pub who: str, pub text: str, pub at_s: i64 }
+
+pub struct Load {
+    pub name: str
+    pub main: str
+    /// The login of the user.
+    pub me: str
+    /// The number of open pull requests in the repository.
+    pub open: u64 = 0
+    pub pulls: Vec<LivePull> = []
+    pub commits: Vec<LiveCommit> = []
+}
+
+/// The merge of a pull request and its commit on main are the same thing.
+priv fn merge_id(number: u64) -> str { "merge-$number" }
+
+priv fn initials(name: str) -> str {
+    let end = name.floor_char_boundary(std.num.min(2, name.len()))
+    std.text.ascii_upper_str(name[0..end].clone())
+}
+
+priv fn Repo.person(mut r: Repo, name: str) -> u64 {
+    for i in 0..r.people.len() { if r.people[i].name == name { return i } }
+    r.people.push(Person { name: name.clone(), initials: initials(name) })
+    r.people.len() - 1
+}
+
+/// The pull request with this number, as an index.
+pub fn Repo.find(r: Repo, number: u64) -> Option<u64> {
+    for i in 0..r.pulls.len() { if r.pulls[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// An event that waits for its place in time.
+priv struct Item { at_s: i64, order: u64, event: Event }
+
+/// An empty repository that a load fills.
+pub fn live(name: str) -> Repo {
+    Repo { name: name.clone(), live: true, people: [Person { name: "", initials: "" }], branches: [Branch { name: "main" }] }
+}
+
+/// Takes a load into the repository. New events go to the end, and the older ones keep their index.
+pub fn Repo.take(mut r: Repo, load: Load, now_s: i64) {
+    r.name = load.name.clone()
+    r.open = load.open
+    r.branches[MAIN].name = load.main.clone()
+    r.people[ME] = Person { name: load.me.clone(), initials: initials(load.me) }
+    let items: Vec<Item> = []
+    for p in load.pulls {
+        let author = r.person(p.author)
+        // The author as the reviewer means that nobody has the review.
+        let reviewer = if p.reviewer == "" { author } else { r.person(p.reviewer) }
+        let old = r.find(p.number)
+        let i = if old is .Some(i) { i } else {
+            r.branches.push(Branch { name: p.branch.clone(), bot: p.bot })
+            r.pulls.push(Pull { number: p.number, title: "", body: "", branch: r.branches.len() - 1, author, reviewer })
+            r.pulls.len() - 1
+        }
+        let before = r.pulls[i].checks_state()
+        r.pulls[i].title = p.title.clone()
+        r.pulls[i].body = p.body.clone()
+        r.pulls[i].reviewer = reviewer
+        r.pulls[i].status = p.status
+        r.pulls[i].note = p.note.clone()
+        r.pulls[i].checks = p.checks.clone()
+        r.pulls[i].counts = .Some((p.add, p.del, p.file_count))
+        let branch = r.pulls[i].branch
+        let after = r.pulls[i].checks_state()
+        if old is .Some(_) && after != before && after != .Running {
+            let event = Event { what: .Check { ok: after == .Passed }, who: author, branch, text: if after == .Passed { "All checks" } else { "A check" }, at: now_s / 60 }
+            items.push(Item { at_s: now_s, order: items.len(), event })
+        }
+        for n in p.news {
+            let id = if n.what == .Merge { merge_id(p.number) } else { n.id.clone() }
+            if !r.known.insert(id) { continue }
+            // New code has a new diff.
+            if n.what is .Push { .. } || n.what == .Rewrite { r.pulls[i].files = [] }
+            let event = Event { what: n.what, who: r.person(n.who), branch, text: n.text.clone(), at: n.at_s / 60 }
+            items.push(Item { at_s: n.at_s, order: items.len(), event })
+        }
+    }
+    for c in load.commits {
+        let id = if c.pull > 0 { merge_id(c.pull) } else { c.id.clone() }
+        if !r.known.insert(id) { continue }
+        let event = Event { what: .Push { commits: 1 }, who: r.person(c.who), branch: MAIN, text: c.text.clone(), at: c.at_s / 60 }
+        items.push(Item { at_s: c.at_s, order: items.len(), event })
+    }
+    items.sort_by({ a, b => if a.at_s != b.at_s { a.at_s.cmp(b.at_s) } else { a.order.cmp(b.order) } })
+    for item in items { r.events.push(item.event.clone()) }
+    r.set_time(now_s)
+}
+
+/// Moves the clock, and finds who worked in the last hour.
+pub fn Repo.set_time(mut r: Repo, now_s: i64) {
+    r.now = now_s / 60
+    for p in mut r.people { p.recent = false }
+    for i in 0..r.events.len() {
+        if r.now - r.events[i].at <= 60 { r.people[r.events[i].who].recent = true }
+    }
+}
+
+/// Reads a patch of Git. Each part starts with a line such as `@@ -10,4 +12,6 @@`.
+pub fn parse_patch(patch: str, most: u64) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let (old, new): (u64, u64) = (0, 0)
+    for l in patch.lines() {
+        if out.len() == most { break }
+        if l.starts_with("@@") {
+            let words = l.split(" ")
+            if words.len() > 2 {
+                old = start_of(words[1])
+                new = start_of(words[2])
+            }
+            if out.len() > 0 { out.push(DiffLine { kind: .Same, number: new, text: "⋯" }) }
+            continue
+        }
+        if l.starts_with("\\") { continue }
+        let text = if l.len() > 0 { l[1..l.len()].clone().replace("\t", "    ") } else { "" }
+        if l.starts_with("+") {
+            out.push(DiffLine { kind: .Added, number: new, text })
+            new += 1
+        } else if l.starts_with("-") {
+            out.push(DiffLine { kind: .Removed, number: old, text })
+            old += 1
+        } else {
+            out.push(DiffLine { kind: .Same, number: new, text })
+            old += 1
+            new += 1
+        }
+    }
+    out
+}
+
+/// The number in `-10,4` or `+12`.
+priv fn start_of(part: str) -> u64 {
+    if part.len() < 2 { return 0 }
+    let rest = part[1..part.len()].clone()
+    let numbers = rest.split(",")
+    std.num.parse_u64(numbers[0]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}

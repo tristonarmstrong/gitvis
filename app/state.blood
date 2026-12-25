@@ -1,0 +1,325 @@
+/// The state of the window and its messages.
+namespace gitvis
+
+pub const HEAD_H: f32 = 60.0
+pub const NEEDS_H: f32 = 76.0
+pub const BAR_H: f32 = 40.0
+/// Below this width, a pull request covers the timeline.
+pub const WIDE: f32 = 980.0
+/// How long the user can take a decision back.
+priv const UNDO_TIME: i64 = 7
+
+pub enum Msg {
+    Wheel { dy: f32 }
+    Top
+    Hover { row: Option<u64> }
+    /// A click on a row opens the pull request of its branch.
+    Pick { row: u64 }
+    /// Opens a pull request and shows its card.
+    Go { pull: u64 }
+    Accept { pull: u64 }
+    Merge { pull: u64 }
+    /// Shows the pull request on GitHub.
+    Browse { pull: u64 }
+    AskAgain { pull: u64 }
+    /// Opens the field for the reason.
+    StartSendBack { pull: u64 }
+    Note { change: ui.FieldChange }
+    SendBack
+    ShowFile { file: u64 }
+    Close
+    Escape
+    Quiet
+    Undo
+    /// The time to take back decision `n` is over.
+    Late { n: u64 }
+    Tick
+    /// The color reached main, so the merge goes into the past.
+    Land
+    /// The next step of the dashes.
+    March
+}
+
+/// The last decision, and the repository before it.
+pub struct Back { repo: flow.Repo, words: str }
+
+pub struct State {
+    pub repo: flow.Repo
+    pub map: flow.Map
+    /// The pull requests that wait for a review or a merge.
+    pub waits: Vec<Wait> = []
+    /// The branch whose line fills with color before its merge shows, and the number of such lines.
+    pub landing: Option<u64> = .None
+    pub lands: u64 = 0
+    /// The color is at main, so the next new rows can show the merge.
+    priv landed: bool = false
+    pub fall: Option<Fall> = .None
+    /// The row (its `key`) that had a card before the last new rows.
+    pub fold: Option<u64> = .None
+    /// The number of events that the timeline shows. New events wait while the user reads older rows.
+    pub shown: u64 = 0
+    pub all: bool = false
+    pub scroll: f32 = 0.0
+    /// The scroll glides after a jump, and follows the hand after a wheel.
+    pub glide: bool = false
+    /// Events from here on are new, and their rows fade in.
+    pub fresh: u64 = 0
+    /// The number of times that new rows came. The motion of new rows follows it.
+    pub pulse: u64 = 0
+    /// A new number shows the rows as a new list, without a glide.
+    pub list: u64 = 0
+    /// The size of the last frame. `draw` uses the size of its own frame.
+    pub w: f32 = 1240.0
+    pub h: f32 = 820.0
+    pub hover: Option<u64> = .None
+    pub open: Option<u64> = .None
+    /// The pull request that the panel shows while it closes.
+    pub last_open: Option<u64> = .None
+    /// The file that shows its lines.
+    pub file: Option<u64> = .Some(0)
+    pub writing: bool = false
+    pub note: ui.TextField = ui.TextField {}
+    pub back: Option<Back> = .None
+    pub decisions: u64 = 0
+    /// The sounds that must play after this turn.
+    pub cues: Vec<sound.Cue> = []
+    /// The work for GitHub after this turn.
+    pub jobs: Vec<Job> = []
+    /// What the user must know about the connection.
+    pub notice: str = ""
+    pub voice: sound.Voice
+    priv next: u64 = 0
+    priv beat: u64 = 0
+}
+
+pub fn new_state(busy: bool) -> State {
+    let repo = if busy { flow.busy() } else { flow.calm() }
+    let shown = repo.events.len()
+    let map = flow.layout(repo, shown, false)
+    let waits = waits(repo, map, [])
+    for w in mut waits { w.fresh = false }
+    State { repo, map, waits, shown, fresh: shown, voice: sound.Voice.new() }
+}
+
+/// The state of a real repository before its first load.
+pub fn live_state(repo: str) -> State {
+    let empty = flow.live(repo)
+    let map = flow.layout(empty, 0, false)
+    State { repo: move empty, map, notice: "Loading…", voice: sound.Voice.new() }
+}
+
+pub fn State.waiting(s: State) -> u64 { s.repo.events.len() - s.shown }
+
+/// The width of the panel in a window of width `w`.
+pub fn panel_w(w: f32) -> f32 { if w < WIDE { w } else { std.num.clamp(w * 0.44, 440.0, 640.0) } }
+
+/// The height of the rows in a window of height `h`.
+pub fn view_h(h: f32) -> f32 { std.num.max(h - HEAD_H - NEEDS_H - BAR_H, 50.0) }
+
+pub fn State.max_scroll(s: State, h: f32) -> f32 { std.num.max(s.map.height() + s.ahead_h() + 24.0 - view_h(h), 0.0) }
+
+pub fn State.scroll_to(mut s: State, y: f32) { s.scroll = std.num.clamp(y, 0.0, s.max_scroll(s.h)) }
+
+/// Makes the rows again. With `reveal`, the events that wait show too.
+fn State.arrange(mut s: State, reveal: bool) {
+    // New rows wait until the merge before them is in main.
+    if reveal && s.landing is .Some(_) { return }
+    defer s.landed = false
+    s.fall = if reveal { .None } else { s.fall }
+    if reveal && s.waiting() > 0 {
+        let before = (s.fresh, s.shown)
+        s.fresh = s.shown
+        s.shown = s.repo.events.len()
+        if s.leaves(true) is .Some(i) {
+            if !s.landed && s.scroll == 0.0 {
+                s.landing = .Some(s.waits[i].branch)
+                s.lands += 1
+                s.fresh = before.0
+                s.shown = before.1
+                return
+            }
+            s.fall = .Some(Fall { branch: s.waits[i].branch, from: s.ahead_at(i), merge: true })
+        } else if s.leaves(false) is .Some(i) {
+            s.fall = .Some(Fall { branch: s.waits[i].branch, from: s.ahead_at(i), merge: false })
+        }
+        s.pulse += 1
+    }
+    s.glide = true
+    let cards: Vec<u64> = []
+    for r in s.map.rows { if r.card is .Some(_) { cards.push(r.key) } }
+    s.map = flow.layout(s.repo, s.shown, s.all)
+    s.fold = .None
+    for r in s.map.rows { if r.card is .None && cards.contains(r.key) { s.fold = .Some(r.key) } }
+    let above = s.ahead_h()
+    s.waits = waits(s.repo, s.map, s.waits)
+    // The rows that the user reads stay at their place.
+    if s.scroll > 0.0 { s.scroll += s.ahead_h() - above }
+    s.hover = .None
+    s.scroll_to(s.scroll)
+}
+
+/// Shows a pull request beside the timeline.
+fn State.show(mut s: State, pull: u64) {
+    if s.open != .Some(pull) {
+        s.file = .Some(0)
+        s.writing = false
+        s.note = ui.TextField {}
+        s.cues.push(.Open)
+    }
+    s.open = .Some(pull)
+    s.ask_files(pull)
+    s.last_open = s.open
+}
+
+/// A decision of the user. `words` tell the result.
+fn State.act(mut s: State, pull: u64, what: flow.What, text: str, cue: sound.Cue, words: str, mut c: ui.Cmds<Msg>) {
+    let before = Back { repo: s.repo.clone(), words: words.clone() }
+    if !s.repo.act(pull, what, text) {
+        s.cues.push(.Refused)
+        return
+    }
+    s.writing = false
+    s.note = ui.TextField {}
+    s.arrange(true)
+    s.cues.push(cue)
+    s.back = .Some(before)
+    s.decisions += 1
+    c.after(std.time.seconds(UNDO_TIME), .Late { n: s.decisions })
+}
+
+/// Takes the last decision back. Later events of other people stay.
+fn State.undo(mut s: State) {
+    let .Some(back) = std.mem.replace(mut s.back, .None) else { return }
+    let first = back.repo.events.len() + 1
+    let repo = back.repo.clone()
+    for i in first..s.repo.events.len() { let _ = repo.record(s.repo.events[i].clone()) }
+    s.repo = move repo
+    s.landing = .None
+    s.fall = .None
+    s.shown = s.repo.events.len()
+    s.fresh = s.shown
+    s.arrange(false)
+    s.cues.push(.Undo)
+}
+
+priv fn note_id() -> ui.Id { ui.key("root").child("page").child("body").child("panel").child("foot").child("field") }
+
+/// Closes the pull request.
+fn State.close(mut s: State) {
+    if s.open is .Some(_) { s.cues.push(.Close) }
+    s.open = .None
+    s.writing = false
+}
+
+pub fn update(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Note { change } => { let _ = s.note.apply_change(change) }
+        other => handle(mut s, move other, mut c)
+    }
+}
+
+/// All messages but `Note`. The VM engine of `blood test` cannot run the text field.
+fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Wheel { dy } => {
+            s.scroll_to(s.scroll + dy)
+            s.glide = false
+            s.hover = .None
+            if s.scroll == 0.0 && s.waiting() > 0 { s.arrange(true) }
+        }
+        .Top => {
+            s.scroll = 0.0
+            s.arrange(true)
+            s.cues.push(.Tap)
+        }
+        .Hover { row } => s.hover = row
+        .Pick { row } => {
+            if row < s.map.rows.len() && s.repo.pull_of(s.map.rows[row].branch) is .Some(p) && (s.repo.live || s.repo.pulls[p].status != .Draft) { s.show(p) }
+        }
+        .Go { pull } => {
+            s.show(pull)
+            s.arrange(true)
+            if s.map.card_top(pull) is .Some(y) { s.scroll_to(y + s.ahead_h() - 60.0) }
+        }
+        .Accept { pull } => s.act(pull, .Accept, "", .Accept, "You accepted “${s.repo.pulls[pull].title}”.", mut c)
+        .Merge { pull } => {
+            // The user must see the line go into main.
+            s.scroll = 0.0
+            s.act(pull, .Merge, "", .Merge, "“${s.repo.pulls[pull].title}” is now in main.", mut c)
+        }
+        .Browse { pull } => {
+            s.jobs.push(.Browse { number: s.repo.pulls[pull].number })
+            s.cues.push(.Tap)
+        }
+        .AskAgain { pull } => s.act(pull, .AskAgain, "", .AskAgain, "You asked ${person(s, s.repo.pulls[pull].reviewer)} again.", mut c)
+        .StartSendBack { pull } => {
+            s.show(pull)
+            s.writing = true
+            s.cues.push(.Tap)
+            c.focus(note_id())
+        }
+        .Note { .. } => {}
+        .SendBack => {
+            let text = s.note.value.clone()
+            if s.open is .Some(p) { s.act(p, .SendBack, text, .SendBack, "You sent it back to ${person(s, s.repo.pulls[p].author)}.", mut c) }
+        }
+        .ShowFile { file } => {
+            s.file = if s.file == .Some(file) { .None } else { .Some(file) }
+            s.cues.push(.Tap)
+        }
+        .Close => s.close()
+        .Escape => {
+            if s.writing {
+                s.writing = false
+                s.cues.push(.Tap)
+            } else { s.close() }
+        }
+        .Quiet => {
+            s.all = !s.all
+            s.list += 1
+            s.cues.push(.Switch { on: s.all })
+            s.arrange(false)
+        }
+        .Undo => s.undo()
+        .Late { n } => { if n == s.decisions { s.back = .None } }
+        .March => {}
+        .Land => {
+            s.landing = .None
+            s.landed = true
+            // The user can be at older rows now.
+            s.arrange(s.scroll == 0.0)
+        }
+        .Tick => {
+            // A real repository has its own events.
+            if s.repo.live { return }
+            // After the events of the sample, the team works more slowly.
+            s.beat += 1
+            if s.next < flow.arrivals().len() || s.beat % 2 == 0 { s.tick() }
+        }
+    }
+}
+
+/// One live event. It shows now only if the user is at the top.
+pub fn State.tick(mut s: State) {
+    let list = flow.arrivals()
+    loop {
+        let e = if s.next < list.len() { flow.Event { at: s.repo.now + 1, ..list[s.next].clone() } } else { flow.more(s.repo, s.next) }
+        s.next += 1
+        let before = s.repo.needs()
+        let cue = event_cue(e)
+        // The user can change a pull request first, and then an event of the sample is not possible.
+        if !s.repo.record(move e) { continue }
+        // Only a new need asks for attention.
+        for n in s.repo.needs() { if !before.contains(n) { cue = .NeedsYou } }
+        s.cues.push(cue)
+        if s.scroll == 0.0 { s.arrange(true) }
+        return
+    }
+}
+
+priv fn event_cue(e: flow.Event) -> sound.Cue {
+    match e.what {
+        .Check { ok } => if ok { .ChecksPassed } else { .ChecksFailed }
+        _ => .Event { who: e.who }
+    }
+}

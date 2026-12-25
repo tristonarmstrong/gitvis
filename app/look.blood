@@ -1,0 +1,112 @@
+/// Colors and small parts on top of `ui.kit`. The color of a line tells the branch. An avatar tells the person.
+namespace gitvis
+
+/// The kit draws all controls in this theme.
+priv const THEME: ui.tokens.Theme = ui.tokens.Theme.Dark
+priv const MAIN_LINE: u32 = 0xc9cdd6
+priv const BRANCHES: [u32; 8] = [0x4c7df0, 0xe08a3c, 0x8b6bd9, 0x2f9e6e, 0xd65f8c, 0x2a9db0, 0x9a8f2e, 0xc9604f]
+
+priv fn theme() -> ui.Theme { ui.kit.kit_theme(THEME) }
+/// The head and the panel are one step above the ground.
+priv fn paper() -> ui.Color { theme().surface }
+priv fn ground() -> ui.Color { theme().bg }
+priv fn edge() -> ui.Color { theme().border }
+priv fn ink() -> ui.Color { theme().text }
+priv fn soft() -> ui.Color { theme().muted }
+priv fn status_ink(t: ui.kit.FeedbackTone) -> ui.Color { ui.kit.kit_status_color(THEME, t) }
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn branch_color(s: State, b: u64) -> ui.Color {
+    if b == flow.MAIN { return rgb(MAIN_LINE) }
+    // A branch that is in main needs no color any more.
+    if s.map.merged[b] { ui.Color.over_srgb(ground(), theme().subtle, 0.7) } else { own_color(s, b) }
+}
+
+/// The color of a branch, also after its merge.
+priv fn own_color(s: State, b: u64) -> ui.Color { rgb(BRANCHES[s.map.colors[b] % 8]) }
+
+priv fn words(c: ui.Color, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(c), font: ui.Font { size_pt, face, explicit_face: true } }
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, text: str, style: ui.Style) { v.text(key, text, v.style(style)) }
+
+/// The text, cut at the end when it is wider than `w`.
+priv fn fit(mut v: ui.View<Msg>, text: str, w: f32, size_pt: f32, face: u8) -> str {
+    let wide = v.measure_text(text, ui.Font.sized(size_pt, face))
+    if wide <= w || wide <= 0.0 { return text.clone() }
+    let keep = (text.len().to_f32() * std.num.max(w * 0.95 - 12.0, 0.0) / wide).floor().to_u64()
+    "${text[0..text.floor_char_boundary(keep)].trim()}…"
+}
+
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, c: ui.Color, size_pt: f32, face: u8) {
+    let shown = fit(mut v, text, w, size_pt, face)
+    label(mut v, key, shown, words(c, size_pt, face))
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.ButtonKind, move msg: Msg) {
+    ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind, size: .Sm }, THEME, move msg)
+}
+
+/// Accept and Merge. The primary button of the kit is red, and red on a decision looks like "no".
+/// So this button has the size of the kit and the green of its `Ok` color.
+priv fn yes_button(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let m = ui.kit.ButtonSize.Sm.metrics()
+    let bg = status_ink(.Ok)
+    let (hover_bg, pressed_bg) = ui.kit.kit_button_fill_states(bg, ground())
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg, pressed_bg, color: .Some(ground()), radius: 6.0, pad: m.pad, font: ui.Font.aligned(m.font_pt, ui.FACE_MEDIUM, .Center), focus_for: id })
+    v.button_box(key, text, .Hug, .Fixed(m.h), st, move msg)
+}
+
+/// The name of a branch, with the color of its line.
+priv fn branch_mark(mut v: ui.View<Msg>, key: str, s: State, b: u64, w: f32) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(branch_color(s, b)), radius: 4.0 }) })
+        line(mut v, "name", s.repo.branches[b].name, w, soft(), 12.0, ui.FACE_REGULAR)
+    }
+}
+
+/// An avatar of the kit. `ring` is the color around it.
+priv fn avatar(mut v: ui.View<Msg>, key: str, s: State, who: u64, size: f32, ring: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(ring), radius: size / 2.0, pad: ui.Insets.all(2.0) })
+    v.col(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: st }) { mut v =>
+        ui.kit.avatar_initials(mut v, "face", s.repo.people[who].initials, size - 4.0, if who == flow.ME { edge() } else { ground() }, ink(), .Circle)
+    }
+}
+
+priv fn person(s: State, who: u64) -> str { if who == flow.ME { "You" } else { s.repo.people[who].name.clone() } }
+
+priv fn status_badge(mut v: ui.View<Msg>, p: flow.Pull) {
+    let (word, tone): (str, ui.kit.BadgeTone) = match p.status {
+        .Draft => ("Draft", .Neutral)
+        .Review => ("In review", .Link)
+        .SentBack => ("Sent back", .Warn)
+        .Accepted => ("Accepted", .Ok)
+        .Merged => ("Merged", .Neutral)
+        .Closed => ("Closed", .Neutral)
+    }
+    // A new state is a new part, so it fades in.
+    v.row("status-$word", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { fade_enter: true, enter_dy: 4.0 }) }) { mut v => ui.kit.badge(mut v, "status", word, tone, THEME) }
+}
+
+/// One line of a longer text.
+priv fn one_line(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), 300))].clone().replace("\n", " ") }
+
+/// "Maya asks Leo", or only the author if nobody has the review.
+priv fn asks(s: State, p: flow.Pull, word: str) -> str {
+    let author = person(s, p.author)
+    if p.reviewer == p.author { author } else { "$author $word ${if p.reviewer == flow.ME && word == "asks" { "you" } else { person(s, p.reviewer) }}" }
+}
+
+/// The name of the main branch.
+priv fn main_name(s: State) -> str { s.repo.branches[flow.MAIN].name.clone() }
+
+priv fn checks_words(p: flow.Pull) -> (str, ui.Color) {
+    if p.checks.len() == 0 { return ("No checks", soft()) }
+    match p.checks_state() {
+        .Passed => ("Checks passed", status_ink(.Ok))
+        .Failed => ("A check failed", status_ink(.Danger))
+        .Running => ("Checks running", status_ink(.Warn))
+    }
+}

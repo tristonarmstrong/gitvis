@@ -1,0 +1,110 @@
+/// Pictures of the window without a display, with real pointer and key events.
+namespace gitvis
+
+@derive(Copy) priv enum Act {
+    Click { x: f32, y: f32 }
+    Wheel { x: f32, y: f32, dy: f32 }
+    Type { ch: i32 }
+    Size { w: i32, h: i32 }
+    Tick
+    /// Waits until a merge is in main.
+    Rest
+    Shot { n: u64 }
+}
+
+priv fn post(mut r: ui.app.Runner<ui.app.Main, Msg>, kind: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.post_event(kind, 0, a, b) }
+}
+
+priv fn at(x: f32) -> i32 { (x * 16.0).to_i32() }
+
+priv fn run_acts(dir: str, busy: bool, acts: [Act], names: [str]) needs { ui.WindowHost, sound.Speaker, std.sys.Stdio, std.sys.Clock } { run_state(dir, new_state(busy), acts, names) }
+
+priv fn run_state(dir: str, move s: State, acts: [Act], names: [str]) needs { ui.WindowHost, sound.Speaker, std.sys.Stdio, std.sys.Clock } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    for i in 0..acts.len() {
+        // The motion of the last act must end, because the clicks have fixed positions.
+        for _k in 0..45 {
+            r.invalidate_all()
+            r.wake_now()
+            std.time.sleep(std.time.millis(10))
+            if !turn(mut r, mut s, false) { return }
+        }
+        match acts[i] {
+            .Click { x, y } => {
+                post(mut r, ui.engine.EV_MOVE, at(x), at(y))
+                post(mut r, ui.engine.EV_DOWN, at(x), at(y))
+                post(mut r, ui.engine.EV_UP, at(x), at(y))
+            }
+            .Wheel { x, y, dy } => {
+                post(mut r, ui.engine.EV_MOVE, at(x), at(y))
+                post(mut r, ui.engine.EV_SCROLL, 0, 0 - at(dy))
+            }
+            .Type { ch } => post(mut r, ui.engine.EV_TEXT, 0, ch)
+            .Size { w, h } => post(mut r, ui.engine.EV_RESIZE, w * 16, h * 16)
+            .Tick => s.tick()
+            .Rest => {}
+            .Shot { n } => {
+                let path = "$dir/${names[n]}.png"
+                let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.screenshot(path) }
+                std.sys.Stdio.eprintln("${names[n]}: rows ${s.map.rows.len()}, lanes ${s.map.lanes}, quiet ${s.map.quiet}, scroll ${s.scroll.to_i64()}, waiting ${s.waiting()}")
+            }
+        }
+    }
+}
+
+priv fn shots(dir: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Stdio, std.sys.Clock } {
+    run_acts(dir, false, [.Shot { n: 0 }, .Click { x: 230.0, y: 98.0 }, .Shot { n: 1 }], ["calm", "review"])
+    run_acts(dir, true, [.Shot { n: 0 }, .Wheel { x: 500.0, y: 400.0, dy: 300.0 }, .Tick, .Tick, .Shot { n: 1 }], ["busy", "waiting"])
+    // The button for the quiet branches, then a narrow window.
+    run_acts(dir, true, [.Click { x: 1140.0, y: 156.0 }, .Shot { n: 0 }], ["all"])
+    run_acts(dir, false, [
+        .Size { w: 760, h: 640 }, .Shot { n: 0 }, .Click { x: 230.0, y: 98.0 }, .Click { x: 610.0, y: 612.0 },
+        .Type { ch: 72 }, .Type { ch: 105 }, .Shot { n: 1 }, .Click { x: 700.0, y: 612.0 }, .Shot { n: 2 },
+    ], ["narrow", "reason", "sent"])
+    run_acts(dir, false, [.Click { x: 230.0, y: 98.0 }, .Click { x: 1180.0, y: 792.0 }, .Shot { n: 0 }, .Click { x: 1180.0, y: 792.0 }, .Rest, .Rest, .Shot { n: 1 }, .Click { x: 546.0, y: 774.0 }, .Shot { n: 2 }], ["accepted", "merged", "undone"])
+    run_acts(dir, true, [.Size { w: 760, h: 640 }, .Shot { n: 0 }], ["narrow-busy"])
+    0
+}
+
+/// Pictures of a real repository. It loads one time.
+priv fn live_shots(dir: str, repo: str) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let s = live_state(repo)
+    let load = github.load(repo, FIRST_PULLS, FIRST_PULLS) catch { e => {
+        std.sys.Stdio.eprintln("gitvis: ${e.words()}")
+        return 1
+    } }
+    s.hear(.Loaded { load: move load }, unix_now())
+    run_state(dir, s.clone(), [.Shot { n: 0 }, .Wheel { x: 500.0, y: 400.0, dy: 900.0 }, .Shot { n: 1 }], ["live", "live-older"])
+    // The first pull request with a lane.
+    let pull: u64 = 0
+    for r in s.map.rows { if r.card is .Some(p) { pull = p; break } }
+    s.show(pull)
+    let files = github.files(repo, s.repo.pulls[pull].number) catch { github.Error.Failed(_) => [] }
+    s.hear(.Files { number: s.repo.pulls[pull].number, files: move files }, unix_now())
+    run_state(dir, s.clone(), [.Shot { n: 0 }, .Wheel { x: 1000.0, y: 500.0, dy: 700.0 }, .Shot { n: 1 }], ["live-open", "live-diff"])
+    s.close()
+    s.all = true
+    s.arrange(false)
+    run_state(dir, move s, [.Shot { n: 0 }], ["live-all"])
+    0
+}
+
+/// Writes each sound six times to WAV files in `dir`, as a user hears them. It plays nothing.
+priv fn sounds(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let voice = sound.Voice.new()
+    for one in sound.all() {
+        for n in 1..7u64 {
+            let b = audio.Buffer { sample_rate: audio.SR, samples: voice.next(one.1, n * 5_000_000_000) }
+            try { audio.write_wav_i16("$dir/${one.0}-$n.wav", b)? } catch {
+                audio.Error { .. } => {
+                    std.sys.Stdio.eprintln("gitvis: cannot write in $dir")
+                    return 1
+                }
+            }
+        }
+    }
+    0
+}

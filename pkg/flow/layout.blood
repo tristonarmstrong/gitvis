@@ -1,0 +1,217 @@
+/// The layout of the timeline: events go in, rows and lanes come out. The newest row is first.
+namespace flow
+
+/// More lanes than this look like spaghetti, so the other branches are quiet.
+pub const MAX_ACTIVE: u64 = 7
+/// A branch without an event in this time is quiet.
+priv const ACTIVE_MINUTES: i64 = 2880
+
+pub const ROW_H: f32 = 50.0
+pub const CARD_H: f32 = 134.0
+/// The number of colors for branches.
+pub const COLORS: u64 = 8
+
+/// One branch line through a row. `up` is the half to newer rows.
+@derive(Copy, Eq) pub struct Line { pub lane: u64, pub branch: u64, pub up: bool = true, pub down: bool = true }
+
+/// `Out` leaves the main line. `In` goes back to it.
+@derive(Copy, Eq) pub enum Bend { None, Out, In }
+
+pub struct Row {
+    /// The newest event of the row, as an index of `Repo.events`.
+    pub event: u64
+    /// The oldest event of the row. It stays the same when the row grows.
+    pub key: u64
+    pub branch: u64
+    pub lane: u64
+    pub commits: u64 = 0
+    /// The number of checks with the same result.
+    pub checks: u64 = 0
+    /// The open pull request that shows as a card here.
+    pub card: Option<u64> = .None
+    pub bend: Bend = .None
+    pub lines: Vec<Line> = []
+}
+
+pub fn Row.height(r: Row) -> f32 { if r.card is .Some(_) { CARD_H } else { ROW_H } }
+
+pub struct Map {
+    pub rows: Vec<Row> = []
+    pub lanes: u64 = 1
+    /// The number of branches and events that do not show.
+    pub quiet: u64 = 0
+    pub quiet_events: u64 = 0
+    /// The color of each branch, less than `COLORS`.
+    pub colors: Vec<u64> = []
+    /// The branches that are in main.
+    pub merged: Vec<bool> = []
+    /// The branches that ended without a merge.
+    pub closed: Vec<bool> = []
+}
+
+pub fn Map.height(m: Map) -> f32 {
+    let h: f32 = 0.0
+    for r in m.rows { h += r.height() }
+    h
+}
+
+/// The distance from the top to the card of a pull request.
+pub fn Map.card_top(m: Map, pull: u64) -> Option<f32> {
+    let y: f32 = 0.0
+    for r in m.rows {
+        if r.card == .Some(pull) { return .Some(y) }
+        y += r.height()
+    }
+    .None
+}
+
+/// The row at a distance from the top.
+pub fn Map.row_at(m: Map, y: f32) -> Option<u64> {
+    if y < 0.0 { return .None }
+    let bottom: f32 = 0.0
+    for i in 0..m.rows.len() {
+        bottom += m.rows[i].height()
+        if y < bottom { return .Some(i) }
+    }
+    .None
+}
+
+/// The branches that get a lane. A branch that needs the user comes first, then the newest.
+priv fn shown_branches(r: Repo, upto: u64, all: bool) -> (Vec<bool>, u64) {
+    let last: Vec<i64> = [-1 for _b in r.branches]
+    for i in 0..upto { last[r.events[i].branch] = i.to_i64() }
+    let must: Vec<bool> = [false for _b in r.branches]
+    for n in r.needs() { must[r.pulls[n.pull].branch] = true }
+    let order: Vec<u64> = []
+    let known: u64 = 0
+    for b in 1..r.branches.len() {
+        if last[b] < 0 { continue }
+        known += 1
+        let fresh = r.now - r.events[last[b].to_u64()].at <= ACTIVE_MINUTES
+        if all || must[b] || (fresh && !r.branches[b].bot) { order.push(b) }
+    }
+    order.sort_by({ a, b =>
+        if must[a] != must[b] { if must[a] { .Less } else { .Greater } } else { last[b].cmp(last[a]) }
+    })
+    let show: Vec<bool> = [false for _b in r.branches]
+    show[MAIN] = true
+    let count: u64 = 0
+    for b in order {
+        if all || must[b] || count < MAX_ACTIVE {
+            show[b] = true
+            count += 1
+        }
+    }
+    (show, known - count)
+}
+
+/// Each branch has its own color. If a shown branch has it already, the next free color is used.
+priv fn pick_colors(show: Vec<bool>) -> Vec<u64> {
+    let used: Vec<bool> = [false for _c in 0..COLORS]
+    let out: Vec<u64> = []
+    for b in 0..show.len() {
+        let color = b % COLORS
+        if show[b] && b != MAIN {
+            for step in 0..COLORS {
+                if !used[(b + step) % COLORS] {
+                    color = (b + step) % COLORS
+                    break
+                }
+            }
+            used[color] = true
+        }
+        out.push(color)
+    }
+    out
+}
+
+/// Takes the lowest free lane. Lane 0 is always the main line.
+priv fn take_lane(mut lanes: Vec<Option<u64>>, branch: u64) -> u64 {
+    for i in 1..lanes.len() {
+        if lanes[i] is .None {
+            lanes[i] = .Some(branch)
+            return i
+        }
+    }
+    lanes.push(.Some(branch))
+    lanes.len() - 1
+}
+
+/// Lays out the first `upto` events. With `all`, quiet branches show too.
+pub fn layout(r: Repo, upto: u64, all: bool) -> Map {
+    let n = std.num.min(upto, r.events.len())
+    let (show, quiet) = shown_branches(r, n, all)
+    let started: Vec<bool> = [false for _b in r.branches]
+    let seen: Vec<bool> = [false for _b in r.branches]
+    let merged: Vec<bool> = [false for _b in r.branches]
+    let closed: Vec<bool> = [false for _b in r.branches]
+    for i in 0..n {
+        let b = r.events[i].branch
+        if r.events[i].what == .Start && !seen[b] { started[b] = true }
+        if r.events[i].what == .Merge { merged[b] = true }
+        if r.events[i].what == .Close { closed[b] = true }
+        seen[b] = true
+    }
+    let lanes: Vec<Option<u64>> = [.Some(MAIN)]
+    // These branches started before the first event, so their lines come from below.
+    for b in 1..r.branches.len() {
+        if show[b] && seen[b] && !started[b] && !r.live { let _ = take_lane(mut lanes, b) }
+    }
+    let known: Vec<bool> = [false for _b in r.branches]
+    let out = Map { quiet, colors: pick_colors(show) }
+    for i in 0..n {
+        let b = r.events[i].branch
+        let what = r.events[i].what
+        // Main shows each merge, also of a branch without a lane.
+        if !show[b] && r.live && what == .Merge {
+            let lines: Vec<Line> = []
+            for l in 0..lanes.len() { if lanes[l] is .Some(other) { lines.push(Line { lane: l, branch: other }) } }
+            out.rows.push(Row { event: i, key: i, branch: b, lane: 0, lines })
+            continue
+        }
+        if !show[b] {
+            out.quiet_events += 1
+            continue
+        }
+        let commits: u64 = if what is .Push { commits } { commits } else { 0 }
+        if commits > 0 && out.rows.len() > 0 {
+            let top = out.rows.len() - 1
+            let before = out.rows[top].event
+            if out.rows[top].commits > 0 && out.rows[top].branch == b && r.events[before].who == r.events[i].who {
+                out.rows[top].commits += commits
+                out.rows[top].event = i
+                continue
+            }
+        }
+        if what is .Check { .. } && out.rows.len() > 0 {
+            let top = out.rows.len() - 1
+            if out.rows[top].checks > 0 && out.rows[top].branch == b && r.events[out.rows[top].event].what == what {
+                out.rows[top].checks += 1
+                out.rows[top].event = i
+                continue
+            }
+        }
+        let lane: u64 = 0
+        for l in 0..lanes.len() { if lanes[l] == .Some(b) { lane = l } }
+        // A real branch has no start event, so its first event leaves main.
+        let first = what == .Start || (r.live && b != MAIN && lane == 0 && !known[b])
+        known[b] = true
+        if b != MAIN && lane == 0 { lane = take_lane(mut lanes, b) }
+        let lines: Vec<Line> = []
+        for l in 0..lanes.len() {
+            if lanes[l] is .Some(other) {
+                let own = other == b && b != MAIN
+                lines.push(Line { lane: l, branch: other, up: !(own && (what == .Merge || what == .Close)), down: !(own && first) })
+            }
+        }
+        let card: Option<u64> = if what == .Open && !merged[b] && !closed[b] { r.pull_of(b) } else { .None }
+        let bend: Bend = if first { .Out } else if what == .Merge && b != MAIN { .In } else { .None }
+        if (what == .Merge || what == .Close) && lane > 0 { lanes[lane] = .None }
+        out.rows.push(Row { event: i, key: i, branch: b, lane, commits, checks: if what is .Check { .. } { 1 } else { 0 }, card, bend, lines })
+    }
+    out.lanes = lanes.len()
+    out.merged = move merged
+    out.closed = move closed
+    out.rows.reverse()
+    out
+}

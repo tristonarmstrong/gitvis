@@ -1,0 +1,231 @@
+/// The timeline: lanes on the left, words and cards on the right.
+namespace gitvis
+
+priv const TIME_W: f32 = 52.0
+/// The middle of the line in a row.
+priv const MID: f32 = 25.0
+
+/// With many lanes, the lines come closer.
+priv fn lane_step(s: State) -> f32 { if s.map.lanes <= 8 { 28.0 } else if s.map.lanes <= 16 { 18.0 } else { 11.0 } }
+priv fn lanes_w(s: State) -> f32 { s.map.lanes.to_f32() * lane_step(s) + 8.0 }
+priv fn lane_x(s: State, lane: u64) -> f32 { lane.to_f32() * lane_step(s) + 16.0 }
+
+/// People show as avatars on the line. Other events are dots.
+priv fn node(mut v: ui.View<Msg>, s: State, i: u64, m: Motion) {
+    // Its point still falls from above "now".
+    if m.falling == .Some(i) { return }
+    let halo = m.halo
+    let row = s.map.rows[i]
+    let e = s.repo.events[row.event].clone()
+    let color = line_color(s, m, if row.lane == 0 || row.bend == .In { flow.MAIN } else { row.branch })
+    let x = lane_x(s, if row.bend == .In { 0 } else { row.lane })
+    let big = (row.commits > 0 || row.card is .Some(_)) && lane_step(s) > 20.0
+    // The point of a new merge waits until the color reaches main.
+    let grown = if row.bend == .In && row.event >= s.fresh && !m.fell { part(halo, 0.85, 0.99) } else { 1.0 }
+    let size: f32 = if big { 24.0 } else if e.what == .Merge { 18.0 * grown } else { 10.0 }
+    if size < 2.0 { return }
+    if row.event >= s.fresh && halo < 1.0 {
+        // A new event sends one soft circle out.
+        let r = 13.0 + 12.0 * halo
+        v.col("halo", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x - r, top: MID - r } }) { mut v =>
+            v.rect("c", ui.Box { w: .Fixed(r * 2.0), h: .Fixed(r * 2.0), style: v.style(ui.Style { bg: .Some(color.with_alpha(0.4 * (1.0 - halo))), radius: r }) })
+        }
+    }
+    v.stack("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x - size / 2.0, top: MID - size / 2.0 } }) { mut v =>
+        if big { avatar(mut v, "who", s, e.who, size, color) }
+        else {
+            let full = e.what == .Merge || row.commits > 0 || row.card is .Some(_)
+            v.rect("dot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: .Some(if full { color } else { ground() }), border_w: 2.0, border: .Some(color), radius: size / 2.0 }) })
+            if e.what == .Merge && grown >= 1.0 {
+                v.canvas_static("check", ui.Size { w: size, h: size }) { mut c =>
+                    check_mark(mut c, 0.0, 0.0)
+                }
+            }
+        }
+    }
+}
+
+/// The two lines of text of a row.
+priv fn row_words(s: State, i: u64) -> (str, str) {
+    let row = s.map.rows[i]
+    let e = s.repo.events[row.event].clone()
+    let who = person(s, e.who)
+    let name = s.repo.branches[e.branch].name.clone()
+    let title = if s.repo.pull_of(e.branch) is .Some(p) { "#${s.repo.pulls[p].number} ${s.repo.pulls[p].title}" } else { name.clone() }
+    match e.what {
+        .Start => ("$who started $name", "New branch from ${main_name(s)}")
+        .Push { .. } => (e.text.clone(), "$who  ·  ${row.commits} ${if row.commits == 1 { "commit" } else { "commits" }}  ·  $name")
+        .Open => ("$who opened a pull request", title)
+        .Accept => ("$who accepted $name", title)
+        .SendBack => ("$who sent back $name", if e.text == "" { title } else { "“${one_line(e.text)}”" })
+        .AskAgain => ("$who asked for a new review", title)
+        .Merge => ("$who merged $name into ${main_name(s)}", title)
+        .Close => ("$who closed $name without a merge", title)
+        .Comment => ("$who commented on $name", if e.text == "" { title } else { "“${one_line(e.text)}”" })
+        .Rewrite => ("$who rewrote the history of $name", "Force push. Older commits of this branch changed.")
+        .Check { ok } => {
+            let result = if ok { "passed" } else { "failed" }
+            (if row.checks == 1 { "${e.text} $result" } else { "${row.checks} checks $result" }, name)
+        }
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>, s: State, pull: u64, w: f32) {
+    let p = s.repo.pulls[pull].clone()
+    let chosen = s.open == .Some(pull)
+    // The frame shows the open pull request in the color of its branch.
+    let st = v.style(ui.Style { radius: 10.0, pad: ui.Insets.all(2.0), bg: .Some(branch_color(s, p.branch).with_alpha(if chosen { 1.0 } else { 0.0 })), transition: .Curve(ui.motion.SETTLE.enter) })
+    let inner = w - 36.0
+    v.col("frame", ui.Box { w: .Fixed(w), h: .Hug, style: st }) { mut v => ui.kit.card_toned(mut v, "card", .Elevated, THEME) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "title", "#${p.number}  ${p.title}", inner - 90.0, ink(), 14.0, ui.FACE_SEMIBOLD)
+            v.spacer("s", .Fill, .Fixed(1.0))
+            status_badge(mut v, p)
+        }
+        line(mut v, "body", if p.status == .SentBack { "“${one_line(p.note)}”" } else { one_line(p.body) }, inner, soft(), 12.5, ui.FACE_REGULAR)
+        v.row("foot", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 12.0, align: .Center }) { mut v =>
+            let (words_of, ink) = checks_words(p)
+            if inner > 430.0 { label(mut v, "by", asks(s, p, "→"), words(soft(), 12.0, ui.FACE_REGULAR)) }
+            label(mut v, "checks", words_of, words(ink, 12.0, ui.FACE_MEDIUM))
+            v.spacer("s", .Fill, .Fixed(1.0))
+            v.row("do", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                button(mut v, "open", if p.step() == .Decide && !s.repo.live { "Review" } else { "Open" }, .Secondary, .Go { pull })
+                if s.repo.live { return }
+                // A review of another person stays possible in the panel.
+                if p.step() == .Decide && p.reviewer == flow.ME {
+                    button(mut v, "back", "Send back", .Secondary, .StartSendBack { pull })
+                    yes_button(mut v, "accept", "Accept", .Accept { pull })
+                }
+                if p.step() == .Merge { yes_button(mut v, "merge", "Merge", .Merge { pull }) }
+            }
+        }
+    } }
+}
+
+priv fn one_row(mut v: ui.View<Msg>, s: State, i: u64, w: f32, lanes_room: f32, m: Motion) {
+    let h = tall(s, m, i)
+    let e = s.map.rows[i].event
+    let left = TIME_W + lanes_room
+    let room = std.num.max(w - left - 22.0, 60.0)
+    let hot = s.hover == .Some(i) && s.map.rows[i].card is .None && s.repo.pull_of(s.map.rows[i].branch) is .Some(_)
+    v.row_at("row", s.map.rows[i].key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { fade_enter: e >= s.fresh }) }) { mut v =>
+        v.col("time", ui.Box { w: .Fixed(TIME_W), h: .Fill, pad: ui.Insets { left: 18.0, top: 17.0 } }) { mut v =>
+            label(mut v, "t", flow.ago(s.repo.now, s.repo.events[e].at), words(soft(), 11.5, ui.FACE_REGULAR))
+        }
+        v.stack("lanes", ui.Box { w: .Fixed(lanes_room), h: .Fill }) { mut v =>
+            node(mut v, s, i, m)
+        }
+        if s.map.rows[i].card is .Some(p) {
+            v.col("side", ui.Box { w: .Fixed(room), h: .Fill, pad: ui.Insets { top: 6.0 } }) { mut v => card(mut v, s, p, room) }
+        } else {
+            let (first, second) = row_words(s, i)
+            let ground = v.style(ui.Style { bg: .Some(edge().with_alpha(if hot { 1.0 } else { 0.0 })), radius: 8.0, transition: .Curve(ui.motion.SWIFT.enter) })
+            v.col("side", ui.Box { w: .Fixed(room), h: .Fixed(h - 4.0), gap: 1.0, pad: ui.Insets { left: 8.0, top: 5.0 }, style: ground }) { mut v =>
+                line(mut v, "a", first, room - 16.0, ink(), 13.5, ui.FACE_MEDIUM)
+                line(mut v, "b", second, room - 16.0, soft(), 12.0, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+priv fn bar(mut v: ui.View<Msg>, s: State) {
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        label(mut v, "title", "Timeline", words(ink(), 13.5, ui.FACE_SEMIBOLD))
+        if s.waiting() > 0 {
+            v.row("wait", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 }) }) { mut v => button(mut v, "new", "↑ ${s.waiting()} new", .Secondary, .Top) }
+        }
+        if s.notice != "" { label(mut v, "notice", s.notice, words(status_ink(.Warn), 12.5, ui.FACE_REGULAR)) }
+        v.spacer("s", .Fill, .Fixed(1.0))
+        if s.repo.live && s.repo.open > 0 { label(mut v, "all-open", "${s.repo.open} open pull requests", words(soft(), 12.5, ui.FACE_REGULAR)) }
+        if s.all { button(mut v, "quiet", "Hide quiet branches", .Ghost, .Quiet) }
+        else if s.map.quiet > 0 {
+            button(mut v, "quiet", "Show ${s.map.quiet} quiet ${if s.map.quiet == 1 { "branch" } else { "branches" }}", .Ghost, .Quiet)
+        }
+    }
+}
+
+priv fn timeline(mut v: ui.View<Msg>, s: State, w: f32, h: f32, open: f32) {
+    let view_h = view_h(h)
+    let most = s.max_scroll(h)
+    let above = s.ahead_h()
+    let all = s.map.height() + above
+    let speed = if s.glide { ui.motion.REFLOW } else { ui.motion.INSTANT }
+    let scroll = v.spring("scroll-${s.list}", std.num.clamp(s.scroll, 0.0, most), speed)
+    // The place of the line "now". The rows hang from it.
+    let now = v.spring("now-${s.list}", above, speed) - scroll
+    let cut = std.num.max(now, 0.0)
+    let rows_h = std.num.max(view_h - cut, 0.0)
+    let lanes_room = v.spring("lanes-${s.list}", lanes_w(s), ui.motion.REFLOW)
+    let pulse = s.pulse.to_f32()
+    let halo = std.num.clamp(1.0 - pulse + v.spring("halo", pulse, ui.motion.DRIFT), 0.0, 1.0)
+    let focus: Option<u64> = if open > 0.0 && s.last_open is .Some(p) { .Some(s.repo.pulls[p].branch) } else { .None }
+    let merging: Option<u64> = .None
+    for r in s.map.rows {
+        // The new rows are the first ones.
+        if r.event < s.fresh { break }
+        if r.bend == .In { merging = .Some(r.branch) }
+    }
+    let lands = s.lands.to_f32()
+    let fill = std.num.clamp(1.0 - lands + v.spring("fill", lands, ui.motion.REFLOW), 0.0, 1.0)
+    let fall = std.num.clamp(1.0 - pulse + v.spring("fall", pulse, ui.motion.REFLOW), 0.0, 1.0)
+    let falling: Option<u64> = if fall < 1.0 { s.fall_row() } else { .None }
+    let fell = s.fall is .Some(f) && f.merge
+    let fold_row: u64 = 0
+    let fold: f32 = 0.0
+    // New rows come out from below "now".
+    let hidden: f32 = 0.0
+    if fall < 1.0 {
+        for i in 0..s.map.rows.len() {
+            if s.map.rows[i].key >= s.fresh { hidden += s.map.rows[i].height() * (1.0 - fall) }
+            if s.fold == .Some(s.map.rows[i].key) {
+                fold_row = i
+                fold = (flow.CARD_H - flow.ROW_H) * (1.0 - fall)
+            }
+        }
+    }
+    let inside = cut - now + hidden
+    let m = Motion { halo, merging, fill, falling, fall, fell, fold_row, fold, after: std.num.clamp(1.0 - pulse + v.spring("after", pulse, ui.motion.CAMERA), 0.0, 1.0), open, focus }
+    let (first, end, y) = visible(s, m, inside, rows_h)
+    v.col("timeline", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        bar(mut v, s)
+        v.stack("area-${s.list}", ui.Box { w: .Fill, h: .Fixed(view_h), style: v.style(ui.Style { clip_children: true, fade_enter: true }) }) { mut v =>
+            v.col("past", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: cut } }) { mut v => v.stack("in", ui.Box { w: .Fill, h: .Fixed(rows_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.row("behind", ui.Box { w: .Fixed(TIME_W + lanes_room), h: .Fixed(rows_h), pad: ui.Insets { left: TIME_W }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.stack("in", ui.Box { w: .Fill, h: .Fill }) { mut v => lines_layer(mut v, s, first, end, y - inside, rows_h, m) }
+            }
+            v.list("rows", ui.Box { w: .Fill, h: .Fixed(rows_h) }, ui.ListAt { first, end, anchor: first, top: y - inside, sticky: .None, count: s.map.rows.len() }) { mut v =>
+                for i in first..end { one_row(mut v, s, i, w, lanes_room, m) }
+            }
+            } }
+            let fall_to = cut - inside + MID
+            if falling is .Some(row) { for i in 0..row { fall_to += s.map.rows[i].height() } }
+            ahead(mut v, s, now, fall_to, w, lanes_room, m)
+            if most > 0.0 {
+                let tall = std.num.max(view_h * view_h / all, 32.0)
+                let top = (view_h - tall - 4.0) * scroll / most + 2.0
+                v.col("bar", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: w - 9.0, top } }) { mut v =>
+                    v.rect("knob", ui.Box { w: .Fixed(5.0), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(theme().subtle.with_alpha(0.4)), radius: 2.5 }) })
+                }
+            }
+        }
+        let hover = s.hover
+        v.on_input() { move e =>
+            let at: Option<u64> = if e.y < cut { .None } else { s.map.row_at(e.y - cut + inside) }
+            match e.kind {
+                .Down { button, .. } => {
+                    if !(button is .Left) || e.x < TIME_W { return .Take }
+                    if e.y < cut {
+                        if s.ahead_pull(now - e.y) is .Some(pull) { return .Send(.Go { pull }) }
+                        return .Take
+                    }
+                    if at is .Some(row) { .Send(.Pick { row }) } else { .Take }
+                }
+                .Up { .. } => .Take
+                .Move => if at == hover { .Pass } else { .Send(.Hover { row: at }) }
+                .Leave => if hover is .None { .Pass } else { .Send(.Hover { row: .None }) }
+                .Wheel { dy, .. } => .Send(.Wheel { dy })
+                _ => .Pass
+            }
+        }
+    }
+}

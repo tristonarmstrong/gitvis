@@ -1,0 +1,177 @@
+/// The branch lines. They are one layer behind the rows, so a light can run along a complete line.
+namespace gitvis
+
+/// The speed of the light in points for each second, and its length.
+priv const LIGHT_SPEED: f32 = 150.0
+priv const LIGHT_LEN: f32 = 52.0
+
+/// The motion that all lines of one frame share. Each value goes from 0 to 1.
+pub struct Motion {
+    /// New rows: the lines draw themselves, and a circle leaves each node.
+    halo: f32 = 1.0
+    /// Slower than `halo`. After a merge, the line keeps its color until this ends.
+    after: f32 = 1.0
+    /// The panel opens, and only the line of its branch stays strong.
+    open: f32 = 0.0
+    focus: Option<u64> = .None
+    /// The branch that goes into main now.
+    merging: Option<u64> = .None
+    /// The color fills the line of `s.landing`.
+    fill: f32 = 1.0
+    /// The row whose point falls from its open end, and how far it is.
+    falling: Option<u64> = .None
+    fall: f32 = 1.0
+    fell: bool = false
+    /// The row whose card becomes a small row, and the height that it still has more.
+    fold_row: u64 = 0
+    fold: f32 = 0.0
+}
+
+/// The height of a row in this frame.
+priv fn tall(s: State, m: Motion, i: u64) -> f32 { s.map.rows[i].height() + if i == m.fold_row { m.fold } else { 0.0 } }
+
+/// The rows in a view, and the top of the first one.
+priv fn visible(s: State, m: Motion, scroll: f32, view_h: f32) -> (u64, u64, f32) {
+    let first: u64 = 0
+    let y: f32 = 0.0
+    while first < s.map.rows.len() && y + tall(s, m, first) <= scroll {
+        y += tall(s, m, first)
+        first += 1
+    }
+    let end = first
+    let bottom = y
+    while end < s.map.rows.len() && bottom < scroll + view_h {
+        bottom += tall(s, m, end)
+        end += 1
+    }
+    (first, end, y)
+}
+
+/// How much of its color a merged line still has.
+pub fn Motion.kept(m: Motion) -> f32 { if m.fell { 1.0 - part(m.after, 0.3, 0.8) } else { 1.0 - part(m.after, 0.9, 0.99) } }
+
+/// One line without a gap. `top` is its newest end in the view.
+@derive(Copy) priv struct Run { lane: u64, branch: u64, top: f32, end: f32, dashed: bool = false }
+
+pub fn Motion.is_weak(m: Motion, b: u64) -> bool { b != flow.MAIN && m.focus is .Some(_) && m.focus != .Some(b) }
+
+/// The color of a line. While a pull request is open, the lines of other branches go back.
+priv fn line_color(s: State, m: Motion, b: u64) -> ui.Color {
+    let c = if m.merging == .Some(b) { ui.Color.over_srgb(branch_color(s, b), own_color(s, b), if m.fell { m.kept() } else { 0.5 * m.kept() }) } else { branch_color(s, b) }
+    if m.is_weak(b) { ui.Color.over_srgb(ground(), c, 1.0 - 0.72 * m.open) } else { c }
+}
+
+priv fn line_width(m: Motion, b: u64) -> f32 {
+    if b == flow.MAIN { 3.0 } else if m.focus == .Some(b) { 2.0 + m.open } else { 2.0 }
+}
+
+/// Joins the parts of the visible rows. `y` is the top of the first row in the view.
+priv fn runs(s: State, m: Motion, first: u64, end: u64, y: f32) -> Vec<Run> {
+    let out: Vec<Run> = []
+    // The run of each lane that can still grow.
+    let last: Vec<Option<u64>> = [.None for _l in 0..s.map.lanes]
+    let top = y
+    for i in first..end {
+        let h = tall(s, m, i)
+        let bend = s.map.rows[i].bend
+        for l in s.map.rows[i].lines {
+            // The bend of a merge replaces the lower part of its own line.
+            let bent = bend == .In && l.branch == s.map.rows[i].branch
+            // Nothing happened yet above the newest row of a branch that waits.
+            let newest = s.dashed_from(l.branch) ?? 0
+            for lower in [false, true] {
+                if if lower { !l.down || bent } else { !l.up } { continue }
+                let from = if lower { top + MID } else { top }
+                let to = if lower { top + h } else { top + MID }
+                let dashed = i < newest || (i == newest && !lower && s.dashed_from(l.branch) is .Some(_))
+                if last[l.lane] is .Some(r) {
+                    if out[r].branch == l.branch && out[r].dashed == dashed && (out[r].end - from).abs() < 1.0 {
+                        out[r].end = to
+                        continue
+                    }
+                }
+                last[l.lane] = .Some(out.len())
+                out.push(Run { lane: l.lane, branch: l.branch, top: from, end: to, dashed })
+            }
+        }
+        top += h
+    }
+    out
+}
+
+/// The bend of a row. It goes from the older end to the newer end. `done` draws only a part.
+priv fn bend(mut c: ui.canvas.Ctx, s: State, m: Motion, i: u64, y: f32, st: ui.canvas.StrokeStyle, done: f32) {
+    let row = s.map.rows[i]
+    let own = lane_x(s, row.lane)
+    let trunk = lane_x(s, 0)
+    let (from, to) = if row.bend == .Out { (trunk, own) } else { (own, trunk) }
+    let h = tall(s, m, i)
+    elbow(mut c, ui.canvas.Pt.new(from, y + h + 0.5), ui.canvas.Pt.new(to, y + MID), y + h - 11.0, st, March {}, done)
+}
+
+priv fn part(x: f32, from: f32, to: f32) -> f32 { std.num.clamp((x - from) / (to - from), 0.0, 1.0) }
+
+/// The lines of the visible rows, from the first row at `y`.
+priv fn lines_layer(mut v: ui.View<Msg>, s: State, first: u64, end: u64, y: f32, view_h: f32, m: Motion) {
+    let all = runs(s, m, first, end, y)
+    let size = ui.Size { w: lanes_w(s), h: view_h }
+    v.canvas("lines", size) { mut c, _t =>
+        let march = March { on: true, t_ns: c.t_ns }
+        for r in all {
+            let x = lane_x(s, r.lane)
+            let st = ui.canvas.StrokeStyle { ink: line_color(s, m, r.branch), width: line_width(m, r.branch) }
+            let low = std.num.min(r.end, view_h)
+            let old = ui.canvas.Pt.new(x, if r.dashed { low } else { r.end })
+            stretch(mut c, old, ui.canvas.Pt.new(x, r.top), 0.0 - low, st, if r.dashed { march } else { March {} })
+            if r.dashed && s.landing == .Some(r.branch) {
+                c.line(old, ui.canvas.Pt.new(x, r.top), ui.canvas.StrokeStyle { width: 3.0, ..st }.sliced(0.0, part(m.fill, 0.0, 0.6)))
+            }
+        }
+        let top = y
+        for i in first..end {
+            let row = s.map.rows[i]
+            let fresh = row.key >= s.fresh && m.halo < 1.0
+            if row.bend != .None {
+                let st = ui.canvas.StrokeStyle { ink: line_color(s, m, row.branch), width: line_width(m, row.branch) }
+                // A new branch grows out of main.
+                bend(mut c, s, m, i, top, st, if fresh && row.bend == .Out { part(m.halo, 0.0, 0.85) } else { 1.0 })
+            }
+            if row.card is .Some(_) {
+                // The thin line ties the card to its branch.
+                c.line(ui.canvas.Pt.new(lane_x(s, row.lane) + 14.0, top + MID), ui.canvas.Pt.new(size.w, top + MID), ui.canvas.StrokeStyle { ink: line_color(s, m, row.branch).with_alpha(0.45), width: 1.5 })
+            }
+            if row.bend == .In && row.event >= s.fresh && m.after < 1.0 && !m.fell {
+                // A merge: the color runs up the line and into main. Then the line becomes gray.
+                let ink = own_color(s, row.branch).with_alpha(m.kept())
+                let st = ui.canvas.StrokeStyle { ink, width: 3.0 }
+                for r in all {
+                    if r.branch == row.branch {
+                        let x = lane_x(s, r.lane)
+                        c.line(ui.canvas.Pt.new(x, std.num.min(r.end, view_h)), ui.canvas.Pt.new(x, r.top), st.sliced(0.0, part(m.halo, 0.0, 0.7)))
+                    }
+                }
+                bend(mut c, s, m, i, top, st, part(m.halo, 0.7, 0.92))
+            }
+            top += tall(s, m, i)
+        }
+    }
+    // The light moves without a new draw. A line that ended or waits has no light.
+    v.canvas("light", size) { mut c, _t =>
+        for r in all {
+            if s.map.merged[r.branch] || s.map.closed[r.branch] || s.dashed_from(r.branch) is .Some(_) { continue }
+            let (from, to) = (std.num.min(r.end, view_h), std.num.max(r.top, 0.0))
+            let len = from - to
+            let alpha = if m.is_weak(r.branch) { 1.0 - m.open } else { 1.0 }
+            if len < LIGHT_LEN || alpha <= 0.0 { continue }
+            let x = lane_x(s, r.lane)
+            // The lights of two lines do not run together.
+            let speed = LIGHT_SPEED * (0.85 + (r.branch % 7).to_f32() * 0.05)
+            let period_ns = ((len + LIGHT_LEN) / speed * 1000.0).to_u64() * 1_000_000
+            let ink = if r.branch == flow.MAIN { status_ink(.Info) } else { ui.Color.over_srgb(branch_color(s, r.branch), ink(), 0.8) }
+            c.line(ui.canvas.Pt.new(x, from), ui.canvas.Pt.new(x, to), ui.canvas.StrokeStyle {
+                ink: ink.with_alpha(alpha), width: line_width(m, r.branch), s0: 0.0, s1: LIGHT_LEN / len, tail_feather_px: LIGHT_LEN * 0.8
+                drift: .Slide { period_ns }
+            })
+        }
+    }
+}

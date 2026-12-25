@@ -1,0 +1,252 @@
+/// The sample project `rider-app`. All people, commits and pull requests here are invented.
+namespace flow
+
+priv const NOW: i64 = 20_000
+
+priv fn ev(minutes_ago: i64, what: What, who: u64, branch: u64, text: str) -> Event {
+    Event { what, who, branch, text: text.clone(), at: NOW - minutes_ago }
+}
+
+priv fn person(name: str, initials: str, recent: bool) -> Person {
+    Person { name: name.clone(), initials: initials.clone(), recent }
+}
+
+priv fn people() -> Vec<Person> {
+    [
+        person("Sam", "SO", true), person("Maya", "MC", true), person("Leo", "LP", true),
+        person("Priya", "PN", true), person("Jonas", "JW", true),
+    ]
+}
+
+priv fn file(path: str, start: u64, lines: [str]) -> File { File { path: path.clone(), lines: parse_diff(start, lines) } }
+priv fn checks(names: [str]) -> Vec<Check> { [Check { name: n.clone() } for n in names] }
+
+priv fn pulls() -> Vec<Pull> {
+    [
+        Pull {
+            number: 41, title: "Ride history with a map of each trip", branch: 4, author: 3, reviewer: 1
+            body: "Riders can open a past trip and see the route, the time and the price."
+            checks: checks(["Build", "Unit tests", "UI tests"])
+            files: [file("Rides/HistoryView.swift", 12, [
+                " struct HistoryView: View {",
+                "+    @State private var selected: Ride?",
+                "     let rides: [Ride]",
+                " }",
+            ])]
+        },
+        Pull {
+            number: 42, title: "Group nearby bikes into clusters", branch: 1, author: 1, reviewer: ME
+            body: "The map drew one pin for each bike, so the city center was slow and full. Now nearby bikes become one cluster with a count. A tap on a cluster zooms in."
+            checks: checks(["Build", "Unit tests", "UI tests"])
+            files: [
+                file("Map/MapView.swift", 48, [
+                    "     func reload(_ bikes: [Bike]) {",
+                    "-        map.removeAnnotations(map.annotations)",
+                    "-        map.addAnnotations(bikes.map(BikePin.init))",
+                    "+        let next = clusterer.clusters(for: bikes, zoom: map.zoom)",
+                    "+        let change = next.difference(from: shown)",
+                    "+        map.apply(change)",
+                    "+        shown = next",
+                    "     }",
+                ]),
+                file("Map/BikeClusterer.swift", 1, [
+                    "+struct BikeClusterer {",
+                    "+    let cell: Double = 64",
+                    "+",
+                    "+    func clusters(for bikes: [Bike], zoom: Double) -> [Cluster] {",
+                    "+        let size = cell / pow(2, zoom)",
+                    "+        let groups = Dictionary(grouping: bikes) { bike in",
+                    "+            GridKey(bike.location, size: size)",
+                    "+        }",
+                    "+        return groups.values.map(Cluster.init)",
+                    "+    }",
+                    "+}",
+                ]),
+                file("MapTests/BikeClustererTests.swift", 1, [
+                    "+func testFarBikesStayApart() {",
+                    "+    let result = BikeClusterer().clusters(for: twoFarBikes, zoom: 14)",
+                    "+    XCTAssertEqual(result.count, 2)",
+                    "+}",
+                ]),
+            ]
+        },
+        Pull {
+            number: 43, title: "Pay for a ride with Apple Pay", branch: 2, author: 2, reviewer: 3
+            body: "Adds Apple Pay to the checkout. The card form stays for riders who do not use it."
+            checks: checks(["Build", "Unit tests", "UI tests"])
+            files: [
+                file("Checkout/CheckoutView.swift", 31, [
+                    "     VStack(spacing: 12) {",
+                    "+        if PaymentService.canUseApplePay {",
+                    "+            ApplePayButton(action: model.payWithApple)",
+                    "+        }",
+                    "         CardForm(card: model.card)",
+                    "     }",
+                ]),
+                file("Checkout/PaymentService.swift", 9, [
+                    "+    static var canUseApplePay: Bool {",
+                    "+        PKPaymentAuthorizationController.canMakePayments()",
+                    "+    }",
+                ]),
+            ]
+        },
+        Pull {
+            number: 44, title: "Dark mode", branch: 3, author: ME, reviewer: 1
+            body: "All screens use the new color names, so they follow the setting of the phone."
+            checks: checks(["Build", "Unit tests", "UI tests"])
+            files: [file("Theme/Colors.swift", 4, [
+                " extension Color {",
+                "-    static let card = Color.white",
+                "-    static let ink = Color.black",
+                "+    static let card = Color(\"Card\")",
+                "+    static let ink = Color(\"Ink\")",
+                " }",
+            ])]
+        },
+        Pull {
+            number: 45, title: "Show the battery level of each bike", branch: 5, author: 4, reviewer: ME
+            body: "The bike sheet shows the battery and the distance that is left. Bikes below 10 % do not show on the map."
+            checks: checks(["Build", "Unit tests"])
+            files: [file("Bikes/BikeSheet.swift", 22, [
+                "     Text(bike.name).font(.headline)",
+                "+    BatteryLabel(level: bike.battery, range: bike.range)",
+                "     UnlockButton(bike: bike)",
+            ])]
+        },
+    ]
+}
+
+priv fn calm_events() -> Vec<Event> {
+    [
+        ev(4300, .Push { commits: 2 }, 2, 0, "Prepare release 2.3"),
+        ev(4200, .Start, 3, 4, ""),
+        ev(4100, .Push { commits: 3 }, 3, 4, "List past rides by month"),
+        ev(3000, .Start, 1, 1, ""),
+        ev(2900, .Push { commits: 1 }, 3, 4, "Draw the route on a small map"),
+        ev(2800, .Open, 3, 4, ""),
+        ev(2700, .Check { ok: true }, 3, 4, "Build"),
+        ev(2690, .Check { ok: true }, 3, 4, "Unit tests"),
+        ev(2680, .Check { ok: true }, 3, 4, "UI tests"),
+        ev(1700, .Push { commits: 4 }, 1, 1, "Group bikes by a grid cell"),
+        ev(1600, .Accept, 1, 4, ""),
+        ev(1560, .Start, 0, 3, ""),
+        ev(1500, .Merge, 3, 4, ""),
+        ev(1400, .Push { commits: 5 }, 0, 3, "Replace fixed colors with names"),
+        ev(1300, .Start, 2, 2, ""),
+        ev(420, .Open, 0, 3, ""),
+        ev(410, .Check { ok: true }, 0, 3, "Build"),
+        ev(405, .Check { ok: true }, 0, 3, "Unit tests"),
+        ev(400, .Check { ok: true }, 0, 3, "UI tests"),
+        ev(300, .Push { commits: 2 }, 2, 2, "Add the Apple Pay button"),
+        ev(240, .Push { commits: 1 }, 4, 0, "Fix a crash when GPS is off"),
+        ev(180, .Push { commits: 2 }, 1, 1, "Animate a cluster when it splits"),
+        ev(150, .SendBack, 1, 3, "The map pins are still white at night. Can you change them too?"),
+        ev(95, .Open, 1, 1, ""),
+        ev(90, .Check { ok: true }, 1, 1, "Build"),
+        ev(88, .Check { ok: true }, 1, 1, "Unit tests"),
+        ev(85, .Check { ok: true }, 1, 1, "UI tests"),
+        ev(70, .Start, 4, 5, ""),
+        ev(48, .Push { commits: 3 }, 2, 2, "Send the payment token to the server"),
+        ev(34, .Open, 2, 2, ""),
+        ev(30, .Check { ok: true }, 2, 2, "Build"),
+        ev(28, .Check { ok: true }, 2, 2, "Unit tests"),
+        ev(9, .Push { commits: 2 }, 4, 5, "Read the battery level from the lock"),
+    ]
+}
+
+priv const RECEIPTS: u64 = 6
+
+priv fn branches() -> Vec<Branch> {
+    [
+        Branch { name: "main" }, Branch { name: "map-clustering" }, Branch { name: "apple-pay" },
+        Branch { name: "dark-mode" }, Branch { name: "ride-history" }, Branch { name: "battery-levels" },
+        Branch { name: "ride-receipts" }, Branch { name: "faster-unlock" }, Branch { name: "ride-goals" },
+    ]
+}
+
+priv fn build(move people: Vec<Person>, move branches: Vec<Branch>, move events: Vec<Event>) -> Repo {
+    let r = Repo { name: "rider-app", people: move people, branches: move branches, pulls: pulls() }
+    for e in move events { let _ = r.record(move e) }
+    r.now = NOW
+    r
+}
+
+/// A small team on a normal day.
+pub fn calm() -> Repo { build(people(), branches(), calm_events()) }
+
+priv const TOPICS: [str; 18] = [
+    "helmet-reminder", "promo-codes", "unlock-retry", "trip-sharing", "parking-zones", "push-settings",
+    "login-passkeys", "support-chat", "price-preview", "map-offline", "widget-ride", "watch-unlock",
+    "refund-flow", "report-damage", "group-rides", "student-plan", "speed-limits", "low-data-mode",
+]
+priv const LIBRARIES: [str; 8] = ["swift-log", "mapbox", "sentry", "lottie", "stripe", "nuke", "keychain", "snapshot-tests"]
+
+/// The same project with 12 people, more than 30 branches, a bot and force pushes.
+pub fn busy() -> Repo {
+    let people = people()
+    for p in [("Aiko", "AT", true), ("Ben", "BK", false), ("Carla", "CR", true), ("Dmitri", "DV", false), ("Elif", "EY", true), ("Femi", "FA", false), ("update-bot", "UB", false)] {
+        people.push(person(p.0, p.1, p.2))
+    }
+    let bot = people.len() - 1
+    let branches = branches()
+    let events = calm_events()
+    for i in 0..TOPICS.len() {
+        let b = branches.len()
+        branches.push(Branch { name: TOPICS[i].clone() })
+        let who = 5 + i % 6
+        // The first topics are new. The last topics are some days old.
+        let age = 200 + i.to_i64() * 260
+        events.push(ev(age + 170, .Start, who, b, ""))
+        events.push(ev(age + 90, .Push { commits: 1 + i % 4 }, who, b, "First version"))
+        if i % 3 == 0 { events.push(ev(age + 40, .Rewrite, who, b, "")) }
+        events.push(ev(age - i.to_i64() * 7, .Push { commits: 1 + i % 3 }, who, b, "Handle the empty state"))
+        if i % 5 == 4 { events.push(ev(age - 120, .Merge, who, b, "")) }
+    }
+    for i in 0..LIBRARIES.len() {
+        let b = branches.len()
+        branches.push(Branch { name: "bump-${LIBRARIES[i]}", bot: true })
+        events.push(ev(60 + i.to_i64() * 130, .Start, bot, b, ""))
+        events.push(ev(59 + i.to_i64() * 130, .Push { commits: 1 }, bot, b, "Update ${LIBRARIES[i]}"))
+    }
+    events.sort_by({ a, b => a.at.cmp(b.at) })
+    build(move people, move branches, move events)
+}
+
+/// The events that come while the prototype runs. The caller sets their time.
+pub fn arrivals() -> Vec<Event> {
+    [
+        ev(0, .Push { commits: 1 }, 4, 5, "Hide bikes below 10 %"),
+        ev(0, .Check { ok: true }, 2, 2, "UI tests"),
+        ev(0, .Open, 4, 5, ""),
+        ev(0, .Accept, 3, 2, ""),
+        ev(0, .Check { ok: true }, 4, 5, "Build"),
+        ev(0, .Start, 1, RECEIPTS, ""),
+        ev(0, .Merge, 2, 2, ""),
+        ev(0, .Push { commits: 2 }, 1, RECEIPTS, "Make a PDF receipt for each ride"),
+        ev(0, .Check { ok: true }, 4, 5, "Unit tests"),
+        ev(0, .Push { commits: 1 }, 1, RECEIPTS, "Add the tax line"),
+    ]
+}
+
+/// Work without an end, after the events of `arrivals`: person, branch and commit message.
+priv const WORK: [(u64, u64, str); 12] = [
+    (2, 7, "Keep the last lock in memory"), (3, 8, "Save a goal for each month"), (1, 6, "Send the receipt by mail"),
+    (4, 0, "Update the list of cities"), (2, 7, "Open the camera before the tap"), (3, 8, "Draw the ring of the goal"),
+    (1, 6, "Show the discount on its own line"), (2, 7, "Try again when the signal drops"), (3, 8, "Count only rides that ended"),
+    (4, 0, "Fix the text for one ride"), (1, 6, "Use the currency of the ride"), (2, 7, "Close the camera after the unlock"),
+]
+
+/// The next live event of the sample, number `n`. The author corrects what the user sent back, and checks end.
+pub fn more(r: Repo, n: u64) -> Event {
+    for p in r.pulls {
+        if p.status == .SentBack && p.author != ME { return Event { what: .Push { commits: 1 }, who: p.author, branch: p.branch, text: "Correct what you asked for", at: r.now + 1 } }
+        if p.status == .Review || p.status == .Accepted {
+            for c in p.checks { if c.state == .Running { return Event { what: .Check { ok: true }, who: p.author, branch: p.branch, text: c.name.clone(), at: r.now + 1 } } }
+        }
+    }
+    let (who, branch, text) = WORK[n % WORK.len()].clone()
+    let known = false
+    for e in r.events { if e.branch == branch { known = true } }
+    if !known { return Event { what: .Start, who, branch, at: r.now + 1 } }
+    Event { what: .Push { commits: 1 + n % 3 }, who, branch, text, at: r.now + 1 }
+}
