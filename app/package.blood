@@ -1,7 +1,7 @@
 /// The window of GitVis.
 Package {
     name: "gitvis"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "gitvis.main"
     caps: [.Env, .Stdio, .Clock, .Fs, .Process, .Scheduler]
     deps: [
