@@ -20,29 +20,54 @@ pub fn Error.words(e: Error) -> str {
     }
 }
 
+/// Without `mine`, the searches are not there. They find each open pull request that is about the user, also an old one.
 priv const QUERY: str = """
-query($$owner:String!,$$name:String!,$$pulls:Int!,$$commits:Int!){
+query($$owner:String!,$$name:String!,$$pulls:Int!,$$commits:Int!,$$mine:Boolean!,$$asked:String!,$$reviewed:String!,$$own:String!,$$assigned:String!,$$named:String!){
  viewer{login}
  repository(owner:$$owner,name:$$name){
   nameWithOwner
   open:pullRequests(states:OPEN){totalCount}
   defaultBranchRef{name target{... on Commit{history(first:$$commits){nodes{oid messageHeadline committedDate author{name user{login}} associatedPullRequests(first:1){nodes{number}}}}}}}
-  pullRequests(first:$$pulls,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
-   id number title bodyText isDraft state createdAt headRefName additions deletions changedFiles
-   author{__typename login}
-   reviewRequests(first:10){nodes{requestedReviewer{... on User{login}}}}
-   commits(last:1){nodes{commit{statusCheckRollup{contexts(first:20){nodes{__typename ... on CheckRun{name conclusion status} ... on StatusContext{context state}}}}}}}
-   timelineItems(last:30,itemTypes:[PULL_REQUEST_COMMIT,HEAD_REF_FORCE_PUSHED_EVENT,PULL_REQUEST_REVIEW,CLOSED_EVENT,MERGED_EVENT]){nodes{
-    __typename
-    ... on PullRequestCommit{id commit{messageHeadline committedDate author{name user{login}}}}
-    ... on HeadRefForcePushedEvent{id createdAt actor{login}}
-    ... on PullRequestReview{id createdAt state bodyText author{__typename login}}
-    ... on ClosedEvent{id createdAt actor{login}}
-    ... on MergedEvent{id createdAt actor{login}}
-   }}
-  }}
- }}
+  pullRequests(first:$$pulls,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{...P}}
+ }
+ asked:search(type:ISSUE,first:20,query:$$asked)@include(if:$$mine){nodes{...P}}
+ reviewed:search(type:ISSUE,first:20,query:$$reviewed)@include(if:$$mine){nodes{...P}}
+ own:search(type:ISSUE,first:20,query:$$own)@include(if:$$mine){nodes{...P}}
+ assigned:search(type:ISSUE,first:20,query:$$assigned)@include(if:$$mine){nodes{...P}}
+ named:search(type:ISSUE,first:20,query:$$named)@include(if:$$mine){nodes{...P ...Talk}}
+}
 """
+
+priv const PULL: str = """
+fragment P on PullRequest{
+ id number title bodyText isDraft state createdAt headRefName additions deletions changedFiles
+ author{__typename login}
+ assignees(first:10){nodes{login}}
+ reviewRequests(first:10){nodes{requestedReviewer{... on User{login}}}}
+ commits(last:1){nodes{commit{statusCheckRollup{contexts(first:20){nodes{__typename ... on CheckRun{name conclusion status} ... on StatusContext{context state}}}}}}}
+ timelineItems(last:30,itemTypes:[PULL_REQUEST_COMMIT,HEAD_REF_FORCE_PUSHED_EVENT,PULL_REQUEST_REVIEW,CLOSED_EVENT,MERGED_EVENT]){nodes{
+  __typename
+  ... on PullRequestCommit{id commit{messageHeadline committedDate author{name user{login}}}}
+  ... on HeadRefForcePushedEvent{id createdAt actor{login}}
+  ... on PullRequestReview{id createdAt state bodyText author{__typename login}}
+  ... on ClosedEvent{id createdAt actor{login}}
+  ... on MergedEvent{id createdAt actor{login}}
+ }}
+}
+"""
+
+/// All that people wrote in a pull request, for the mentions.
+priv const TALK: str = """
+fragment Talk on PullRequest{
+ createdAt bodyText author{__typename login}
+ comments(last:50){nodes{createdAt bodyText author{__typename login}}}
+ reviews(last:30){nodes{createdAt bodyText author{__typename login}}}
+ reviewThreads(last:30){nodes{comments(last:10){nodes{createdAt bodyText author{__typename login}}}}}
+}
+"""
+
+/// The open pull requests in `place` that have this link to the user.
+priv fn about(place: str, link: str) -> str { "is:pr is:open sort:updated-desc $link:@me $place" }
 
 /// True for a name such as `owner/name`.
 pub fn is_name(s: str) -> bool {
@@ -97,9 +122,16 @@ priv fn gh(move args: Vec<str>, partial: bool) -> Vec<u8> needs { std.sys.Proces
 }
 
 /// The answer of GitHub with the newest `pulls` pull requests and `commits` commits of main. `read` makes a load from it.
-pub fn fetch(repo: str, pulls: u64, commits: u64) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+/// With `mine`, it has all open pull requests that are about the user too.
+pub fn fetch(repo: str, pulls: u64, commits: u64, mine: bool) -> Vec<u8> needs { std.sys.Process } fails { Error } {
     let parts = repo.split("/")
-    gh(["api", "graphql", "-f", "query=$QUERY", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-F", "pulls=$pulls", "-F", "commits=$commits"], false)?
+    let args: Vec<str> = ["api", "graphql", "-f", "query=$QUERY$PULL$TALK", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-F", "pulls=$pulls", "-F", "commits=$commits", "-F", "mine=$mine"]
+    let place = "repo:$repo"
+    for (key, link) in [("asked", "user-review-requested"), ("reviewed", "reviewed-by"), ("own", "author"), ("assigned", "assignee"), ("named", "mentions")] {
+        args.push("-f")
+        args.push("$key=${about(place, link)}")
+    }
+    gh(move args, false)?
 }
 
 pub fn read(answer: [u8]) -> flow.Load fails { Error } {
@@ -118,18 +150,24 @@ pub struct Peek {
 
 priv const PEEK: str = """
 nameWithOwner open:pullRequests(states:OPEN){totalCount}
-pullRequests(first:40,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt state isDraft reviewDecision author{login}
-reviewRequests(first:10){nodes{requestedReviewer{... on User{login}}}}}}
+pullRequests(first:40,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt}}
 """
 
 /// Asks for many repositories in one request. A repository that is not there any more does not come back.
 pub fn peek(repos: [str]) -> Vec<Peek> needs { std.sys.Process } fails { Error } {
     let query = "query{viewer{login}"
+    let place = ""
     for i in 0..repos.len() {
         let parts = repos[i].split("/")
         query.push(" r$i:repository(owner:\"${parts[0]}\",name:\"${parts[1]}\"){$PEEK}")
+        place.push(" repo:${repos[i]}")
     }
-    query.push("}")
+    let short = "number isDraft repository{nameWithOwner}"
+    query.push(" asked:search(type:ISSUE,first:50,query:\"${about(place, "user-review-requested")}\"){nodes{... on PullRequest{$short}}}")
+    query.push(" reviewed:search(type:ISSUE,first:30,query:\"${about(place, "reviewed-by")}\"){nodes{... on PullRequest{repository{nameWithOwner} ...P}}}")
+    query.push(" own:search(type:ISSUE,first:50,query:\"${about(place, "author")}\"){nodes{... on PullRequest{$short reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}")
+    query.push(" assigned:search(type:ISSUE,first:50,query:\"${about(place, "assignee")}\"){nodes{... on PullRequest{$short}}}")
+    query.push(" named:search(type:ISSUE,first:30,query:\"${about(place, "mentions")}\"){nodes{... on PullRequest{$short ...Talk}}}}$PULL$TALK")
     let out = gh(["api", "graphql", "-f", "query=$query"], true)?
     parse_peeks(out.view_of(), repos.len()) catch { std.json.Bad { .. } => fail .Failed("GitHub gave an answer that GitVis cannot read.") }
 }
@@ -170,27 +208,99 @@ priv fn cut(text: str, most: u64) -> str { if text.len() <= most { text.clone() 
 pub fn parse_peeks(json: [u8], count: u64) -> Vec<Peek> fails { std.json.Bad } {
     let out: Vec<Peek> = []
     let data = std.json.Cursor.new(json).field("data")?
-    let me = login(data, "viewer")?
+    let waiting = parse_waiting(data, login(data, "viewer")?)?
     for i in 0..count {
         let .Some(r) = data.opt_field("r$i")? else { continue }
         let one = Peek { name: r.field("nameWithOwner")?.as_str()?, open: r.field("open")?.field("totalCount")?.as_u64()? }
         let pulls = r.field("pullRequests")?.field("nodes")?
         while pulls.next_elem()? is .Some(p) {
             one.changes.push(seconds(p.field("updatedAt")?.as_str()?))
-            if p.field("state")?.as_str()? != "OPEN" || p.bool_or("isDraft", false)? { continue }
-            let decision = p.str_or("reviewDecision", "")?
-            let mine = login(p, "author")? == me
-            let asked = false
-            let list = p.field("reviewRequests")?.field("nodes")?
-            while list.next_elem()? is .Some(a) {
-                if a.opt_field("requestedReviewer")? is .Some(who) && who.str_or("login", "")? == me { asked = true }
-            }
-            if if mine { decision == "CHANGES_REQUESTED" } else { asked } { one.needs += 1 }
         }
+        for w in waiting { if w.0 == one.name { one.needs += 1 } }
         out.push(move one)
     }
     out
 }
+
+/// The pull requests of a peek that need the user: the repository and the number. The reasons are the same as in `flow.Repo.needs`.
+priv fn parse_waiting(data: std.json.Cursor, me: str) -> Vec<(str, u64)> fails { std.json.Bad } {
+    let out: Vec<(str, u64)> = []
+    for key in ["asked", "reviewed", "own", "assigned", "named"] {
+        let .Some(found) = data.opt_field(key)? else { continue }
+        let list = found.field("nodes")?
+        while list.next_elem()? is .Some(p) {
+            let ready = !p.bool_or("isDraft", false)?
+            let counts = match key {
+                "asked" => ready
+                "reviewed" => new_code(parse_pull(p, me)?, me)
+                "own" => ready && own_waits(p)?
+                "named" => parse_mention(p, me)? is .Some(_)
+                _ => true
+            }
+            let one = (p.field("repository")?.field("nameWithOwner")?.as_str()?, p.field("number")?.as_u64()?)
+            if counts && !out.contains(one) { out.push(move one) }
+        }
+    }
+    out
+}
+
+/// The user reviewed this one, and it waits for a review again.
+priv fn new_code(p: flow.LivePull, me: str) -> bool { p.author != me && p.reviewer == me && p.status == .Review }
+
+/// The user must do something for this own pull request.
+priv fn own_waits(p: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let decision = p.str_or("reviewDecision", "")?
+    let checks = "SUCCESS"
+    let last = p.field("commits")?.field("nodes")?
+    if last.next_elem()? is .Some(c) && c.field("commit")?.opt_field("statusCheckRollup")? is .Some(roll) { checks = roll.str_or("state", "")? }
+    decision == "CHANGES_REQUESTED" || checks == "FAILURE" || checks == "ERROR" || (decision == "APPROVED" && checks == "SUCCESS")
+}
+
+/// Something that a person wrote.
+priv struct Said { who: str, text: str, at_s: i64, bot: bool }
+
+priv fn parse_said(c: std.json.Cursor) -> Said fails { std.json.Bad } {
+    let bot = if c.opt_field("author")? is .Some(a) { a.str_or("__typename", "")? == "Bot" } else { false }
+    Said { who: login(c, "author")?, text: c.str_or("bodyText", "")?, at_s: seconds(c.field("createdAt")?.as_str()?), bot }
+}
+
+/// The last mention of the user, if the user wrote nothing after it. The mentions of bots do not count.
+priv fn parse_mention(p: std.json.Cursor, me: str) -> Option<flow.Mention> fails { std.json.Bad } {
+    let all: Vec<Said> = [parse_said(p)?]
+    for key in ["comments", "reviews"] {
+        let list = p.field(key)?.field("nodes")?
+        while list.next_elem()? is .Some(c) { all.push(parse_said(c)?) }
+    }
+    let threads = p.field("reviewThreads")?.field("nodes")?
+    while threads.next_elem()? is .Some(t) {
+        let list = t.field("comments")?.field("nodes")?
+        while list.next_elem()? is .Some(c) { all.push(parse_said(c)?) }
+    }
+    let answer: i64 = 0
+    let out: Option<flow.Mention> = .None
+    for a in all { if a.who == me && a.at_s > answer { answer = a.at_s } }
+    for a in all {
+        if a.bot || a.who == me || a.at_s <= answer || !names(a.text, me) { continue }
+        if out is .Some(o) && o.at_s >= a.at_s { continue }
+        out = .Some(flow.Mention { who: a.who.clone(), text: cut(a.text, 1000), at_s: a.at_s })
+    }
+    out
+}
+
+/// True if the text has `@me` as a complete name.
+priv fn names(text: str, me: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let name = "@${std.text.ascii_lower_str(me)}"
+    let from: u64 = 0
+    loop {
+        let at = low.find_from(name, from) catch { std.NotFound { .. } => return false }
+        let end = at + name.len()
+        if (at == 0 || !in_name(low.byte(at - 1))) && (end == low.len() || !in_name(low.byte(end))) { return true }
+        from = end
+    }
+}
+
+priv fn in_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' }
 
 pub fn parse(json: [u8]) -> flow.Load fails { std.json.Bad } {
     let data = std.json.Cursor.new(json).field("data")?
@@ -208,6 +318,19 @@ pub fn parse(json: [u8]) -> flow.Load fails { std.json.Bad } {
     }
     let pulls = repo.field("pullRequests")?.field("nodes")?
     while pulls.next_elem()? is .Some(p) { out.pulls.push(parse_pull(p, out.me)?) }
+    for key in ["asked", "reviewed", "own", "assigned", "named"] {
+        // A quick load, and an answer that an older GitVis saved, do not have this part.
+        let .Some(found) = data.opt_field(key)? else { continue }
+        out.mine = true
+        let list = found.field("nodes")?
+        while list.next_elem()? is .Some(p) {
+            let number = p.field("number")?.as_u64()?
+            let at = out.pulls.len()
+            for i in 0..out.pulls.len() { if out.pulls[i].number == number { at = i } }
+            if at == out.pulls.len() { out.pulls.push(parse_pull(p, out.me)?) }
+            if key == "named" { out.pulls[at].mention = parse_mention(p, out.me)? }
+        }
+    }
     out
 }
 
@@ -225,6 +348,10 @@ priv fn parse_pull(p: std.json.Cursor, me: str) -> flow.LivePull fails { std.jso
             let name = who.str_or("login", "")?
             if out.reviewer == "" || name == me { out.reviewer = name }
         }
+    }
+    if p.opt_field("assignees")? is .Some(all) {
+        let list = all.field("nodes")?
+        while list.next_elem()? is .Some(a) { if a.str_or("login", "")? == me { out.assigned = true } }
     }
     let state = p.field("state")?.as_str()?
     let open = state == "OPEN"

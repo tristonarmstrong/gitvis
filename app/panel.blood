@@ -132,6 +132,7 @@ priv fn panel(mut v: ui.View<Msg>, s: State, pull: u64, full: f32) {
             if p.status == .SentBack {
                 v.col("sent", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { fade_enter: true, enter_dy: -8.0 }) }) { mut v => ui.kit.callout(mut v, "note", .Warn, "Sent back", p.note, THEME) }
             }
+            if p.mention is .Some(m) { ui.kit.callout(mut v, "mention", .Info, mention_words(p), m.text, THEME) }
             paragraph(mut v, "body", p.body, w, ink())
             checks_list(mut v, p)
             files_list(mut v, s, p, w)

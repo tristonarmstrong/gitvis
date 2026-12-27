@@ -27,6 +27,8 @@ pub struct LivePull {
     pub del: u64 = 0
     pub file_count: u64 = 0
     pub checks: Vec<Check> = []
+    pub assigned: bool = false
+    pub mention: Option<Mention> = .None
     pub news: Vec<News> = []
 }
 
@@ -42,6 +44,8 @@ pub struct Load {
     pub open: u64 = 0
     pub pulls: Vec<LivePull> = []
     pub commits: Vec<LiveCommit> = []
+    /// This load has all open pull requests that are about the user, also the old ones, and their mentions.
+    pub mine: bool = false
 }
 
 /// The merge of a pull request and its commit on main are the same thing.
@@ -65,15 +69,21 @@ pub fn Repo.find(r: Repo, number: u64) -> Option<u64> {
 }
 
 /// An event that waits for its place in time.
-priv struct Item { at_s: i64, order: u64, event: Event }
+priv struct Item { at_s: i64, order: u64, event: Event, old: bool = false }
 
 /// An empty repository that a load fills.
 pub fn live(name: str) -> Repo {
     Repo { name: name.clone(), live: true, people: [Person { name: "", initials: "" }], branches: [Branch { name: "main" }] }
 }
 
-/// Takes a load into the repository. New events go to the end, and the older ones keep their index.
-pub fn Repo.take(mut r: Repo, load: Load, now_s: i64) {
+/// Takes a load into the repository. New events go to the end.
+/// An old pull request can come later than the others, for example when the user gets it. Its old events go to their
+/// place in time. The result has one number for each of them: the index that the event after it had before.
+pub fn Repo.take(mut r: Repo, load: Load, now_s: i64) -> Vec<u64> {
+    if load.mine { for p in mut r.pulls {
+        p.assigned = false
+        p.mention = .None
+    } }
     r.name = load.name.clone()
     r.open = load.open
     r.branches[MAIN].name = load.main.clone()
@@ -96,6 +106,8 @@ pub fn Repo.take(mut r: Repo, load: Load, now_s: i64) {
         r.pulls[i].status = p.status
         r.pulls[i].note = p.note.clone()
         r.pulls[i].checks = p.checks.clone()
+        r.pulls[i].assigned = p.assigned
+        if load.mine { r.pulls[i].mention = p.mention.clone() }
         r.pulls[i].counts = .Some((p.add, p.del, p.file_count))
         let branch = r.pulls[i].branch
         let after = r.pulls[i].checks_state()
@@ -109,7 +121,7 @@ pub fn Repo.take(mut r: Repo, load: Load, now_s: i64) {
             // New code has a new diff.
             if n.what is .Push { .. } || n.what == .Rewrite { r.pulls[i].files = [] }
             let event = Event { what: n.what, who: r.person(n.who), branch, text: n.text.clone(), at: n.at_s / 60 }
-            items.push(Item { at_s: n.at_s, order: items.len(), event })
+            items.push(Item { at_s: n.at_s, order: items.len(), event, old: old is .None })
         }
     }
     for c in load.commits {
@@ -119,8 +131,27 @@ pub fn Repo.take(mut r: Repo, load: Load, now_s: i64) {
         items.push(Item { at_s: c.at_s, order: items.len(), event })
     }
     items.sort_by({ a, b => if a.at_s != b.at_s { a.at_s.cmp(b.at_s) } else { a.order.cmp(b.order) } })
-    for item in items { r.events.push(item.event.clone()) }
+    let places = r.place(items)
     r.set_time(now_s)
+    places
+}
+
+/// Puts sorted items into the events. See `take`.
+priv fn Repo.place(mut r: Repo, items: Vec<Item>) -> Vec<u64> {
+    let before = std.mem.replace(mut r.events, [])
+    let places: Vec<u64> = []
+    let late = items.filter { x => x.old && before.len() > 0 && x.event.at < before[before.len() - 1].at }
+    let k: u64 = 0
+    for i in 0..before.len() {
+        while k < late.len() && late[k].event.at < before[i].at {
+            r.events.push(late[k].event.clone())
+            places.push(i)
+            k += 1
+        }
+        r.events.push(before[i].clone())
+    }
+    for x in items { if !(x.old && before.len() > 0 && x.event.at < before[before.len() - 1].at) { r.events.push(x.event.clone()) } }
+    places
 }
 
 /// Moves the clock, and finds who worked in the last hour.

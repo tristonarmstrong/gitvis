@@ -36,6 +36,8 @@ pub enum Msg {
     Close
     Escape
     Quiet
+    /// Shows the next cards of "Needs you".
+    MoreNeeds
     Undo
     /// The time to take back decision `n` is over.
     Late { n: u64 }
@@ -151,6 +153,8 @@ pub struct State {
     pub cues: Vec<sound.Cue> = []
     /// The work for GitHub after this turn.
     pub jobs: Vec<Job> = []
+    /// The part of "Needs you" that shows, if not all cards have room.
+    pub need_page: u64 = 0
     pub update: Update = .No
     /// The window must close, because the new version starts.
     pub leave: bool = false
@@ -407,6 +411,10 @@ fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
             s.list += 1
             s.cues.push(.Switch { on: s.all })
             s.arrange(false)
+        }
+        .MoreNeeds => {
+            s.need_page += 1
+            s.cues.push(.Tap)
         }
         .Undo => s.undo()
         .Late { n } => { if n == s.decisions { s.back = .None } }
