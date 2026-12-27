@@ -92,19 +92,26 @@ You can also type the name, or paste a GitHub link, in the start screen. Press E
 | `gitvis` | Open the list of repositories, with the sample `rider-app` at the end |
 | `gitvis --busy` | Open the sample with 12 people and more than 30 branches |
 | `gitvis OWNER/NAME` | Show a GitHub repository, read-only. A GitHub link works too |
+| `gitvis --update` | Install the newest release |
+| `gitvis --version` | Show the version |
 | `gitvis --sounds DIR` | Write all sounds as WAV files |
 | `./install.sh --remove` | Remove GitVis |
 
 If the shell does not find `gitvis`, add `~/.local/bin` to your `PATH`.
+
+## Updates
+
+GitVis looks for a new [release](https://github.com/tristonarmstrong/gitvis/releases) at the start and each 6 hours. It needs no GitHub login for this.
+If there is one, the head shows a button. GitVis downloads the release, compares its checksum, and replaces the installed copy. Then it asks you to restart.
+A copy that you start from `build/` does not update.
 
 ## Build from source
 
 You need:
 
 - Linux on aarch64 or x86_64, with systemd and a Vulkan driver, or macOS 15 or newer on Apple silicon
-- [Blood](https://github.com/anomalyco/blood/releases) 0.0.19 and Clang
+- [Blood](https://github.com/anomalyco/blood/releases) 0.0.19 and Clang. Linux needs Clang 19 or newer
 - On Linux: `curl`, `unzip` and `pkg-config`
-- On macOS: `rsvg-convert` (`brew install librsvg`), only for `./install.sh`
 - `gh`, only for real repositories
 
 <details>
@@ -149,6 +156,7 @@ Run the tests of the package that you change:
 tools/b test pkg/flow/
 tools/b test pkg/github/
 tools/b test pkg/sound/
+tools/b test pkg/update/
 tools/b test app/ --engine vm
 ```
 

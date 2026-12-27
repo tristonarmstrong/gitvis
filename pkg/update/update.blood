@@ -90,7 +90,7 @@ fi
 
 priv fn sh(script: str, args: [str], seconds: u64) -> str needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", "$HERE$script", "gitvis"]
+    cmd.args = ["-c", "$HERE\n$script", "gitvis"]
     for a in args { cmd.args.push(a.clone()) }
     cmd.timeout_ns = seconds * SECOND
     let got = std.sys.run_bytes(cmd, 0) catch { std.sys.IoError { .. } => fail .Failed("The update took too long.") }

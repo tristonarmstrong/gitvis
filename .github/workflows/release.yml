@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-15
@@ -21,6 +22,7 @@ jobs:
           - os: ubuntu-24.04-arm
             blood: linux-arm64
             sum: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+    name: ${{ matrix.blood }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -28,15 +30,15 @@ jobs:
       - name: Compare the tag with the version
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(tools/version.sh)"
-      - name: Install the headers and Clang 18
+      - name: Install the headers and Clang 19
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev libdbus-1-dev
+          sudo apt-get install -y clang-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev libdbus-1-dev
           mkdir -p "$RUNNER_TEMP/bin"
-          ln -s "$(command -v clang-18)" "$RUNNER_TEMP/bin/clang"
+          ln -s "$(command -v clang-19)" "$RUNNER_TEMP/bin/clang"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
       - name: Install Blood 0.0.19
         env:
           FILE: blood-0.0.19-${{ matrix.blood }}.tar.gz
@@ -52,11 +54,8 @@ jobs:
         run: |
           for p in flow github sound update; do tools/b test "pkg/$p/"; done
           tools/b test app/ --engine vm
-      - run: tools/release.sh
-      - name: Start the program
-        run: |
-          mkdir out && tar -xzf build/dist/*.tar.gz -C out
-          test "$(out/gitvis --version || out/GitVis.app/Contents/MacOS/gitvis --version)" = "gitvis $(tools/version.sh)"
+      # This also makes the archive.
+      - run: tools/test-update.sh
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.blood }}

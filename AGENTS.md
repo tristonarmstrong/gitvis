@@ -6,6 +6,7 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 - `pkg/github`: loads a repository through the program `gh` (one GraphQL request) and the files of a pull request. `gh` keeps the login.
 - `app`: the window. `live.blood` has the worker that loads every 15 seconds. `state.blood` has the messages, `timeline.blood` the lanes and cards, `panel.blood` the pull request view, `pick.blood` the list of repositories, `loading.blood` the gray rows of the first load, `store.blood` the saved files.
 - `pkg/sound`: `cues.blood` makes the sounds with `audio.sfx` from Blood. `c/speaker.c` mixes them and plays them through ALSA (Linux) or an Audio Queue (macOS).
+- `pkg/update`: the version, and the update from the releases on GitHub with `curl`. The shell scripts are in `update.blood`.
 - `pkg/ui`, `pkg/abi`: copies from `~/Projects/hemoshot` without tests. Do not edit them. One exception, approved by the user: `ui_gpu_resize` in `pkg/ui/linux/wgpu_linux.c` builds the surface of a window only with the next frame. Keep it when you copy again.
 
 ## Commands
@@ -16,7 +17,9 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 - Install for this user, with the icon and the app menu entry: `./install.sh`. Remove: `./install.sh --remove`.
 - `build/gitvis` opens the list of repositories. The sample `rider-app` is its last row.
 - Real repository: `build/gitvis OWNER/NAME`, and `build/gitvis --shots DIR OWNER/NAME` for pictures.
-- Tests: `tools/b test pkg/github/`, `tools/b test pkg/flow/`, `tools/b test pkg/sound/`, and `tools/b test app/ --engine vm`. The native engine does not find `libwgpu_native.so`.
+- Tests: `tools/b test pkg/github/`, `tools/b test pkg/flow/`, `tools/b test pkg/sound/`, `tools/b test pkg/update/`, and `tools/b test app/ --engine vm`. The native engine does not find `libwgpu_native.so`.
+- A real update with a local server: `tools/test-update.sh`. Run it after a change in `pkg/update` or in the scripts of `tools`.
+- A release: change the version in `pkg/update/update.blood` and `app/package.blood`, merge, then push the tag `vX.Y.Z`. The mirror brings the tag to GitHub, and `.github/workflows/release.yml` builds and publishes. Only the user makes a release.
 - Sounds as WAV files: `build/gitvis --sounds DIR`.
 - Pictures without a display: `build/gitvis --shots DIR`. It sends real clicks at fixed positions (`app/shots.blood`).
 
@@ -24,6 +27,7 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 
 - The color of a line tells the branch. An avatar tells the person.
 - In the sample, the state of a pull request comes only from events (`Repo.record`). In a real repository, it comes from GitHub (`Repo.take`).
+- An update starts only with a click or with `--update`. A look for one that fails shows nothing. The names of the archives and `SHA256SUMS` are a contract with the installed copies, so do not change them.
 - GitVis changes nothing on GitHub. `record` refuses all actions when `Repo.live` is true.
 - A load adds only events with a new id. Comments of bots do not show. Main shows the merge of each branch, also without a lane.
 - Accept and Merge are two steps. Send back needs a reason.
