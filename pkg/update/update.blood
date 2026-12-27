@@ -34,7 +34,14 @@ pub fn Error.words(e: Error) -> str {
 priv const HERE: str = """
 set -eu
 base=$${GITVIS_UPDATE_URL:-https://github.com/tristonarmstrong/gitvis/releases}
-if [ "$$(uname -s)" = Darwin ]; then exe=$$(readlink -f "$$(ps -o comm= -p "$$PPID")"); else exe=$$(readlink "/proc/$$PPID/exe"); fi
+if [ "$$(uname -s)" = Darwin ]; then
+    # This is the name that the user wrote. Without a folder, the shell found it in PATH.
+    exe=$$(ps -o comm= -p "$$PPID")
+    case "$$exe" in */*) ;; *) exe=$$(command -v "$$exe") || exit 3 ;; esac
+    exe=$$(readlink -f "$$exe") || exit 3
+else
+    exe=$$(readlink "/proc/$$PPID/exe")
+fi
 # Linux adds this after an update.
 exe=$${exe%" (deleted)"}
 case "$$exe" in
@@ -95,7 +102,10 @@ priv fn sh(script: str, args: [str], seconds: u64) -> str needs { std.sys.Proces
     cmd.timeout_ns = seconds * SECOND
     let got = std.sys.run_bytes(cmd, 0) catch { std.sys.IoError { .. } => fail .Failed("The update took too long.") }
     if got.status == .Code(3) { fail .NotInstalled }
-    if got.status != .Code(0) { fail .Failed((std.bytes.to_str(got.stderr.view_of()) ?? "").trim().clone()) }
+    if got.status != .Code(0) {
+        let why = (std.bytes.to_str(got.stderr.view_of()) ?? "").trim().clone()
+        fail .Failed(if why == "" { "The update failed." } else { why })
+    }
     std.bytes.to_str(got.stdout.view_of()) ?? ""
 }
 

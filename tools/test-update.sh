@@ -33,6 +33,10 @@ try() {
     echo "ok $1"
 }
 try "no release" "404" "$version"
+# The shell finds the program through PATH and a link, as after install.sh.
+mkdir "$tmp/path"; ln -s "$run" "$tmp/path/gitvis"
+full=$run; PATH=$tmp/path:$PATH; run=gitvis
+try "a start through PATH" "404" "$version"
 cp "$tmp/src/build/dist/$new" "$file"; sums; echo x >> "$file"
 try "a changed file" "wrong checksum" "$version"
 mkdir "$tmp/bad"; tar -xzf "$tmp/src/build/dist/$new" -C "$tmp/bad"
@@ -41,5 +45,6 @@ tar -czf "$file" -C "$tmp/bad" $(ls "$tmp/bad"); sums
 try "a release that does not start" "does not start" "$version"
 cp "$tmp/src/build/dist/$new" "$file"; sums
 try "a good release" "Installed gitvis 99.0.0" 99.0.0
+run=$full
 try "the same release again" "newest version" 99.0.0
 [ "$(uname -s)" != Darwin ] || codesign -v "$app/GitVis.app"
