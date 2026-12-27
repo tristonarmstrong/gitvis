@@ -76,7 +76,7 @@ priv fn home_shots(dir: str) needs { ui.WindowHost, sound.Speaker, std.sys.Stdio
     s.pick.now_s = 1_000_000
     s.pick.list = [Watched { name: "omacom/omarchy", color: 1, seen_s: 999_700, open: 5339 }, Watched { name: "anomalyco/blood", seen_s: 992_800, open: 475 }, Watched { name: "tristonarmstrong/gitvis", color: 3, seen_s: 900_000 }]
     s.pick.news = [github.Peek { name: "omacom/omarchy", open: 5341, changes: [999_900, 999_800, 5] }, github.Peek { name: "anomalyco/blood", open: 475, needs: 1, changes: [999_000] }]
-    run_state(dir, s.clone(), [.Shot { n: 0 }, .Click { x: 1196.0, y: 382.0 }, .Shot { n: 1 }, .Click { x: 300.0, y: 148.0 }, .Type { ch: 111 }, .Type { ch: 109 }, .Shot { n: 2 }, .Click { x: 720.0, y: 148.0 }, .Shot { n: 3 }, .Click { x: 28.0, y: 30.0 }, .Shot { n: 4 }], ["home", "home-dropped", "home-search", "load-first", "home-again"])
+    run_state(dir, s.clone(), [.Shot { n: 0 }, .Click { x: 1196.0, y: 382.0 }, .Shot { n: 1 }, .Click { x: 300.0, y: 148.0 }, .Type { ch: 111 }, .Type { ch: 109 }, .Shot { n: 2 }, .Click { x: 720.0, y: 148.0 }, .Shot { n: 3 }, .Click { x: 28.0 + lead(), y: 30.0 }, .Shot { n: 4 }], ["home", "home-dropped", "home-search", "load-first", "home-again"])
     // A saved repository while the news come, and after that.
     let sync = new_state(false)
     sync.phase = .Saved
@@ -84,6 +84,16 @@ priv fn home_shots(dir: str) needs { ui.WindowHost, sound.Speaker, std.sys.Stdio
     sync.phase = .Live
     sync.synced = "12 new since your last visit"
     run_state(dir, move sync, [.Shot { n: 0 }], ["synced"])
+    // The steps of an update of GitVis.
+    let newer = s.clone()
+    let release = update.Release { version: "0.2.0", file: "", sum: "" }
+    newer.update = .Ready { release: release.clone() }
+    run_state(dir, newer.clone(), [.Shot { n: 0 }], ["update"])
+    newer.update = .Failed { why: "The download has a wrong checksum.", release: move release }
+    run_state(dir, move newer, [.Shot { n: 0 }], ["update-failed"])
+    let done = new_state(false)
+    done.update = .Done
+    run_state(dir, move done, [.Size { w: 760, h: 520 }, .Shot { n: 0 }], ["update-done"])
     let bad = s.clone()
     bad.enter("a/b")
     bad.hear(.Failed { visit: bad.visit, repo: "a/b", pulls: QUICK_PULLS, why: github.Error.NotFound.words(), gone: true }, 1_000_000)

@@ -1,0 +1,5 @@
+/// Replaces an installed GitVis with the newest release of GitHub.
+Package {
+    name: "update"
+    caps: [.Process]
+}

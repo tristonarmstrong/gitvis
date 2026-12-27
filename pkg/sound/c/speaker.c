@@ -1,7 +1,13 @@
-// A small mixer on one thread. It loads ALSA at run time, so the build needs no audio headers,
-// and a computer without ALSA is only silent. The device closes after 2 seconds without sound.
+// A small mixer on one thread. The device closes after 2 seconds without sound.
+// Linux: it loads ALSA at run time, so the build needs no audio headers, and a computer without ALSA is only silent.
+// macOS: it plays through an Audio Queue.
 #define _GNU_SOURCE
+#ifdef __APPLE__
+#include <AudioToolbox/AudioToolbox.h>
+#include <dispatch/dispatch.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -19,13 +25,89 @@ static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static bool running;
 static _Atomic uint64_t played;
 
+// Each system has these four functions. `device_write` waits until the device takes the block.
+#ifdef __APPLE__
+
+enum { BUFFERS = 4 }; // 40 ms of latency, as on Linux.
+
+typedef struct {
+    AudioQueueRef queue;
+    AudioQueueBufferRef buffers[BUFFERS];
+    dispatch_semaphore_t empty;
+    unsigned next;
+    bool started;
+} device;
+
+static device speaker;
+
+static bool device_load(void) { return true; }
+
+// The queue gives the buffers back in the order in which it got them.
+static void buffer_done(void *user, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+    (void)queue; (void)buffer;
+    dispatch_semaphore_signal(((device *)user)->empty);
+}
+
+static void device_close(device *d) {
+    AudioQueueDispose(d->queue, true);
+    dispatch_release(d->empty);
+    *d = (device){0};
+}
+
+static device *device_open(void) {
+    device *d = &speaker;
+    AudioStreamBasicDescription format = {
+        .mSampleRate = RATE,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = 2 * sizeof(float),
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = 2 * sizeof(float),
+        .mChannelsPerFrame = 2,
+        .mBitsPerChannel = 32,
+    };
+    *d = (device){0};
+    if (AudioQueueNewOutput(&format, buffer_done, d, nullptr, nullptr, 0, &d->queue) != noErr) return nullptr;
+    // The first value is 0, because a release below the first value stops the program.
+    d->empty = dispatch_semaphore_create(0);
+    for (int i = 0; i < BUFFERS; i++) {
+        dispatch_semaphore_signal(d->empty);
+        if (AudioQueueAllocateBuffer(d->queue, BLOCK * 2 * sizeof(float), &d->buffers[i]) != noErr) {
+            device_close(d);
+            return nullptr;
+        }
+    }
+    return d;
+}
+
+static bool device_write(device *d, const float *samples) {
+    // A device that stops must not hold the thread.
+    if (dispatch_semaphore_wait(d->empty, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) return false;
+    AudioQueueBufferRef buffer = d->buffers[d->next % BUFFERS];
+    memcpy(buffer->mAudioData, samples, BLOCK * 2 * sizeof *samples);
+    buffer->mAudioDataByteSize = BLOCK * 2 * sizeof *samples;
+    if (AudioQueueEnqueueBuffer(d->queue, buffer, 0, nullptr) != noErr) return false;
+    d->next++;
+    // The start waits for all buffers, so that the first sound has no gap.
+    if (!d->started && d->next == BUFFERS) {
+        if (AudioQueueStart(d->queue, nullptr) != noErr) return false;
+        d->started = true;
+    }
+    atomic_fetch_add(&played, BLOCK);
+    return true;
+}
+
+#else
+
+typedef void device;
+
 static int (*pcm_open)(void **, const char *, int, int);
 static int (*pcm_set)(void *, int, int, unsigned, unsigned, int, unsigned);
 static long (*pcm_write)(void *, const void *, unsigned long);
 static int (*pcm_recover)(void *, int, int);
 static int (*pcm_close)(void *);
 
-static bool load(void) {
+static bool device_load(void) {
     void *lib = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return false;
     pcm_open = (typeof(pcm_open))dlsym(lib, "snd_pcm_open");
@@ -35,6 +117,30 @@ static bool load(void) {
     pcm_close = (typeof(pcm_close))dlsym(lib, "snd_pcm_close");
     return pcm_open && pcm_set && pcm_write && pcm_recover && pcm_close;
 }
+
+static void device_close(device *d) { pcm_close(d); }
+
+static device *device_open(void) {
+    void *pcm = nullptr;
+    if (pcm_open(&pcm, "default", 0, 0) < 0) return nullptr;
+    // 0: playback. 14: 32-bit float. 3: interleaved. 40 ms of latency.
+    if (pcm_set(pcm, 14, 3, 2, RATE, 1, 40000) < 0) { pcm_close(pcm); return nullptr; }
+    return pcm;
+}
+
+static bool device_write(device *d, const float *samples) {
+    for (long left = BLOCK; left > 0;) {
+        long n = pcm_write(d, samples, (unsigned long)left);
+        if (n < 0) n = pcm_recover(d, (int)n, 1);
+        if (n < 0) return false;
+        left -= n;
+        samples += n * 2;
+        atomic_fetch_add(&played, (uint64_t)n);
+    }
+    return true;
+}
+
+#endif
 
 // The caller holds the lock.
 static bool any(void) {
@@ -68,11 +174,8 @@ static void *work(void *unused) {
         pthread_mutex_lock(&lock);
         while (!any()) pthread_cond_wait(&wake, &lock);
         pthread_mutex_unlock(&lock);
-        void *pcm = nullptr;
-        // 0: playback. 14: 32-bit float. 3: interleaved. 40 ms of latency.
-        bool ok = pcm_open(&pcm, "default", 0, 0) >= 0;
-        if (ok && pcm_set(pcm, 14, 3, 2, RATE, 1, 40000) < 0) { pcm_close(pcm); ok = false; }
-        if (!ok) {
+        device *d = device_open();
+        if (!d) {
             pthread_mutex_lock(&lock);
             drop_all();
             pthread_mutex_unlock(&lock);
@@ -83,17 +186,9 @@ static void *work(void *unused) {
             idle = any() ? 0 : idle + 1;
             mix(out);
             pthread_mutex_unlock(&lock);
-            const float *at = out;
-            for (long left = BLOCK; left > 0;) {
-                long n = pcm_write(pcm, at, (unsigned long)left);
-                if (n < 0) n = pcm_recover(pcm, (int)n, 1);
-                if (n < 0) { idle = IDLE_BLOCKS; break; }
-                left -= n;
-                at += n * 2;
-                atomic_fetch_add(&played, (uint64_t)n);
-            }
+            if (!device_write(d, out)) break;
         }
-        pcm_close(pcm);
+        device_close(d);
     }
     return nullptr;
 }
@@ -103,7 +198,7 @@ int32_t gitvis_sound_play(const float *samples, size_t len) {
     static int state; // 0: not tried, 1: ready, -1: not possible
     if (len == 0) return 0;
     pthread_mutex_lock(&lock);
-    if (state == 0) state = load() ? 1 : -1;
+    if (state == 0) state = device_load() ? 1 : -1;
     if (state == 1 && !running) {
         pthread_t thread;
         running = pthread_create(&thread, nullptr, work, nullptr) == 0;

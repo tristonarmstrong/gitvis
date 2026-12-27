@@ -1,0 +1,38 @@
+namespace gitvis
+
+priv fn release() -> update.Release { update.Release { version: "9.0.0", file: "f", sum: "s" } }
+
+test "the user starts an update, and it stays in all screens" {
+    let s = home_state()
+    send(mut s, .Update)
+    assert s.jobs.len() == 0
+    s.hear(.Update { step: .Ready { release: release() } }, 0)
+    s.enter("a/b")
+    s.jobs = []
+    send(mut s, .Update)
+    assert s.update is .Busy && s.jobs == [Job.Update { release: release() }]
+    // A second click, or a late look, changes nothing.
+    send(mut s, .Update)
+    s.hear(.Update { step: .Ready { release: release() } }, 0)
+    assert s.update is .Busy && s.jobs.len() == 1
+    s.hear(.Update { step: .Done }, 0)
+    s.home()
+    assert s.update is .Done && !s.leave
+}
+
+test "a failed update can start again" {
+    let s = home_state()
+    s.hear(.Update { step: .Failed { why: "no", release: release() } }, 0)
+    send(mut s, .Update)
+    assert s.update is .Busy && s.jobs.len() == 1
+}
+
+test "the restart opens the same repository, and the window waits for it" {
+    let s = home_state()
+    s.enter("a/b")
+    s.jobs = []
+    send(mut s, .Restart)
+    assert s.jobs == [Job.Restart { repo: "a/b" }] && !s.leave
+    s.hear(.Leave, 0)
+    assert s.leave
+}

@@ -10,6 +10,8 @@ priv const NEXT_PULLS: u64 = 12
 priv const QUICK_PULLS: u64 = 5
 /// After this number of loads, a large one makes the copy on this computer new.
 priv const FULL_EACH: u64 = 20
+/// The time between two looks for a new version of GitVis.
+priv const UPDATE_NS: u64 = 21_600_000_000_000
 /// The time between two looks at all repositories of the list.
 priv const PEEK_NS: u64 = 60_000_000_000
 /// One request asks for this number of repositories at most.
@@ -21,6 +23,10 @@ priv const MOST_PEEKS: u64 = 12
     Files { visit: u64, repo: str, number: u64 }
     Browse { visit: u64, repo: str, number: u64 }
     Peek { repos: Vec<str> }
+    CheckUpdate
+    Update { release: update.Release }
+    /// `repo` opens again after the restart, if it is not empty.
+    Restart { repo: str }
 }
 
 pub enum Answer {
@@ -29,6 +35,9 @@ pub enum Answer {
     /// `gone` means that GitHub does not show this repository.
     Failed { visit: u64, repo: str, pulls: u64, why: str, gone: bool }
     Peeked { list: Vec<github.Peek> }
+    Update { step: Update }
+    /// The new GitVis starts soon, so this one closes.
+    Leave
 }
 
 priv fn failed(visit: u64, repo: str, pulls: u64, e: github.Error) -> Answer { .Failed { visit, repo: repo.clone(), pulls, why: e.words(), gone: e is .NotFound } }
@@ -56,6 +65,24 @@ priv fn do_job(move job: Job, dir: Option<str>) -> Option<Answer> needs { std.sy
         .Peek { repos } => {
             // The list is useful without the news, so a failure shows nothing.
             try { .Some(.Peeked { list: github.peek(repos)? }) } catch { github.Error.Failed(_) | github.Error.NotFound => .None }
+        }
+        .CheckUpdate => {
+            // Without the network, the next look can find it. The user did not ask, so a failure shows nothing.
+            let found: Option<update.Release> = update.check() catch { update.Error.Failed(_) | update.Error.NotInstalled => .None }
+            if found is .Some(release) { .Some(.Update { step: .Ready { release } }) } else { .None }
+        }
+        .Update { release } => {
+            try {
+                update.install(release)?
+                .Some(.Update { step: .Done })
+            } catch { e => .Some(.Update { step: .Failed { why: e.words(), release } }) }
+        }
+        .Restart { repo } => {
+            let args: Vec<str> = if repo == "" { [] } else { [repo] }
+            try {
+                update.restart(args)?
+                .Some(.Leave)
+            } catch { update.Error.Failed(_) | update.Error.NotInstalled => .Some(.Update { step: .Done }) }
         }
     }
 }
@@ -136,6 +163,13 @@ fn State.hear(mut s: State, move a: Answer, now_s: i64) {
             if pulls != QUICK_PULLS { s.notice = why }
         }
         .Peeked { list } => s.pick.hear(list)
+        .Update { step } => {
+            // A look that ends late must not hide an update that runs or is complete.
+            if step is .Ready { .. } && (s.update is .Busy || s.update is .Done) { return }
+            if step is .Failed { .. } { s.cues.push(.Refused) }
+            s.update = move step
+        }
+        .Leave => s.leave = true
     }
 }
 
@@ -170,6 +204,8 @@ fn State.ask_files(mut s: State, pull: u64) {
 
 /// Decides when to ask GitHub.
 @derive(Copy) priv struct Desk {
+    /// The time of the next look for a new version of GitVis.
+    update: u64 = 0
     /// The visit that has its first load.
     visit: u64 = 0
     /// A load runs now.
@@ -184,6 +220,10 @@ fn State.ask_files(mut s: State, pull: u64) {
 /// Gives the workers their next jobs, and reads or writes the files.
 priv fn Desk.serve(mut d: Desk, mut s: State, dir: Option<str>, now: u64, now_s: i64) needs { std.sys.Fs, std.sys.Stdio } {
     s.pick.now_s = now_s
+    if now >= d.update {
+        d.update = now + UPDATE_NS
+        s.jobs.push(.CheckUpdate)
+    }
     if s.pick.dirty && dir is .Some(at) {
         s.pick.dirty = false
         write_list(at, s.pick.list)
@@ -259,7 +299,7 @@ priv fn run(move s: State) -> u8 needs { ui.WindowHost, sound.Speaker, std.sys.P
         loop {
             desk.serve(mut s, dir, std.sys.Clock.now(), unix_now())
             for j in std.mem.replace(mut s.jobs, []) { let _ = jobs.send(j.clone()) }
-            if !turn(mut r, mut s, true) { break }
+            if !turn(mut r, mut s, true) || s.leave { break }
             if r.has_open_error(ui.app.MAIN) {
                 std.sys.Stdio.eprintln("gitvis: cannot open a window")
                 out = 2

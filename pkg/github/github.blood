@@ -73,13 +73,18 @@ pub fn name_in(text: str) -> Option<str> {
 
 /// With `partial`, an answer that has only some of the data is good too.
 priv fn gh(move args: Vec<str>, partial: bool) -> Vec<u8> needs { std.sys.Process } fails { Error } {
-    let cmd = std.sys.command("gh")
-    cmd.args = move args
+    let mac = std.os.target() == .MacOs
+    let cmd = std.sys.command(if mac { "/bin/sh" } else { "gh" })
+    // An app from Finder does not get the PATH of the shell. `install.sh` writes the folder of gh into GITVIS_PATH.
+    cmd.args = if mac { ["-c", "PATH=$$PATH:$$GITVIS_PATH:/opt/homebrew/bin:/usr/local/bin; exec gh \"$$@\"", "gh"] } else { [] }
+    for a in args { cmd.args.push(a.clone()) }
     cmd.timeout_ns = 30 * SECOND
     try {
         let got = std.sys.run_bytes(cmd, 0)?
         let std.sys.BytesOutput { status, stdout, stderr, .. } = move got
         if status != .Code(0) && !(partial && stdout.len() > 0) {
+            // The shell gives 127 if it does not find gh.
+            if mac && status == .Code(127) { fail .Failed("Cannot find gh. Install it from cli.github.com.") }
             let why = std.bytes.to_str(stderr.view_of()) ?? ""
             if why.contains("Could not resolve to a Repository") { fail .NotFound }
             fail .Failed(if why.contains("auth login") { "Log in first: gh auth login" } else { "GitHub gave no answer: ${why.trim()}" })
@@ -137,7 +142,7 @@ pub fn files(repo: str, number: u64) -> Vec<flow.File> needs { std.sys.Process }
 
 /// Shows a pull request in the browser.
 pub fn browse(repo: str, number: u64) needs { std.sys.Process } fails { Error } {
-    let cmd = std.sys.command("xdg-open")
+    let cmd = std.sys.command(if std.os.target() == .MacOs { "open" } else { "xdg-open" })
     cmd.args = ["https://github.com/$repo/pull/$number"]
     cmd.timeout_ns = 10 * SECOND
     try { let _ = std.sys.run_bytes(cmd, 0)? } catch { std.sys.IoError { .. } => fail .Failed("Cannot open the browser.") }

@@ -6,6 +6,7 @@ Package {
     deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }, Dep { name: "audio.sfx", source: .Blood, caps: [.Fs] }]
     ffi: .Some { value: Ffi {
         symbols: ["gitvis_sound_*"]
+        macos: Link { c_sources: ["c/speaker.c"], c_flags: ["-std=c23", "-O2"], frameworks: ["AudioToolbox"] }
         linux: Link { c_sources: ["c/speaker.c"], c_flags: ["-std=c23", "-O2"], libs: ["m"] }
     } }
 }

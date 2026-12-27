@@ -1,15 +1,20 @@
 /// The window: the head, the strip of things that need the user, and the body.
 namespace gitvis
 
+/// macOS draws its three window buttons over the left end of the head.
+priv fn lead() -> f32 { if std.os.target() == .MacOs { 68.0 } else { 0.0 } }
+
 priv fn head(mut v: ui.View<Msg>, s: State, w: f32) {
     if s.place == .Pick {
-        v.row("home", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+        v.row("home", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 18.0 + lead(), right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
             logo(mut v, 28.0)
             label(mut v, "name", "GitVis", words(ink(), 17.0, ui.FACE_SEMIBOLD))
+            v.spacer("s", .Fill, .Fixed(1.0))
+            update_part(mut v, s, w)
         }
         return
     }
-    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0 + lead(), right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
         v.row("title", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
             sign_button(mut v, "back", "Back to all repositories", false, .Home)
             label(mut v, "name", s.repo.name, words(ink(), 17.0, ui.FACE_SEMIBOLD))
@@ -37,6 +42,24 @@ priv fn head(mut v: ui.View<Msg>, s: State, w: f32) {
             label(mut v, "wait-$text", text, ui.Style { fade_enter: true, fade_exit: true, ..words(soft(), 12.5, ui.FACE_REGULAR) })
         }
         sync_pill(mut v, s)
+        update_part(mut v, s, w)
+    }
+}
+
+/// The steps of an update of GitVis. Without one, it shows nothing.
+priv fn update_part(mut v: ui.View<Msg>, s: State, w: f32) {
+    match s.update {
+        .No => {}
+        .Ready { release } => button(mut v, "update", "Update to ${release.version}", .Secondary, .Update)
+        .Busy => v.row("updating", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "turn", 14.0, soft())
+            label(mut v, "t", "Updating", words(soft(), 13.0, ui.FACE_MEDIUM))
+        }
+        .Done => button(mut v, "restart", "Restart to update", .Secondary, .Restart)
+        .Failed { why, .. } => {
+            if w >= WIDE { line(mut v, "why", why, 300.0, status_ink(.Warn), 12.5, ui.FACE_REGULAR) }
+            button(mut v, "update", "Try the update again", .Secondary, .Update)
+        }
     }
 }
 

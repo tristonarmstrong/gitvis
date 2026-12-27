@@ -62,6 +62,10 @@ pub enum Msg {
     Synced
     /// The first load of this visit takes long.
     Slow { visit: u64 }
+    /// Installs the new version of GitVis.
+    Update
+    /// Starts the new version.
+    Restart
 }
 
 /// The two screens: the list of repositories, and one repository.
@@ -76,6 +80,18 @@ pub enum Msg {
     /// The state of the last visit.
     Saved
     Live
+}
+
+/// A newer version of GitVis.
+pub enum Update {
+    /// There is none.
+    No
+    Ready { release: update.Release }
+    /// It downloads.
+    Busy
+    /// It is installed. The next start uses it.
+    Done
+    Failed { why: str, release: update.Release }
 }
 
 /// The last decision, and the repository before it.
@@ -135,6 +151,9 @@ pub struct State {
     pub cues: Vec<sound.Cue> = []
     /// The work for GitHub after this turn.
     pub jobs: Vec<Job> = []
+    pub update: Update = .No
+    /// The window must close, because the new version starts.
+    pub leave: bool = false
     /// What the user must know about the connection.
     pub notice: str = ""
     pub voice: sound.Voice
@@ -168,6 +187,7 @@ pub fn State.enter(mut s: State, name: str) {
     next.pick = Pick { list: std.mem.take(mut s.pick.list), news: std.mem.take(mut s.pick.news), dirty: s.pick.dirty, now_s: s.pick.now_s, drops: s.pick.drops, trash: std.mem.take(mut s.pick.trash) }
     next.kept = std.mem.take(mut s.kept)
     next.voice = std.mem.replace(mut s.voice, sound.Voice.new())
+    next.update = std.mem.replace(mut s.update, .No)
     next.w = s.w
     next.h = s.h
     // These numbers go on, because old timers and the motion of the last repository use them.
@@ -404,6 +424,22 @@ fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
         .Synced => { s.synced = "" }
         .Slow { visit } => { if visit == s.visit { s.slow = true } }
         .Home => s.home()
+        .Update => {
+            let found: Option<update.Release> = match s.update {
+                .Ready { release } => .Some(release.clone())
+                .Failed { release, .. } => .Some(release.clone())
+                _ => .None
+            }
+            if found is .Some(release) {
+                s.update = .Busy
+                s.jobs.push(.Update { release })
+                s.cues.push(.Tap)
+            }
+        }
+        .Restart => {
+            s.jobs.push(.Restart { repo: if s.place == .Watch && s.repo.live { s.repo.name.clone() } else { "" } })
+            s.cues.push(.Tap)
+        }
         .Focus => {
             s.ask_focus = false
             if s.place == .Pick { c.focus(find_id()) }

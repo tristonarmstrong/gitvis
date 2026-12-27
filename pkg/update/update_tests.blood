@@ -1,0 +1,24 @@
+namespace update
+
+priv const SUM: str = "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+
+test "the newest release for this system" {
+    let sums = "$SUM  gitvis-0.10.0-linux-arm64.tar.gz\n$SUM  gitvis-0.10.0-macos-arm64.tar.gz\n"
+    let .Some(r) = find(sums, "macos-arm64", "0.9.3") else { assert false; return }
+    assert r.version == "0.10.0" && r.file == "gitvis-0.10.0-macos-arm64.tar.gz" && r.sum == SUM
+    assert find(sums, "linux-x86_64", "0.9.3").is_none()
+}
+
+test "the same or an older release is not an update" {
+    let sums = "$SUM  gitvis-0.2.0-macos-arm64.tar.gz\n"
+    assert find(sums, "macos-arm64", "0.2.0").is_none()
+    assert find(sums, "macos-arm64", "0.2.1").is_none()
+    assert find(sums, "macos-arm64", "1.0.0").is_none()
+    assert find(sums, "macos-arm64", "0.1.9").is_some()
+}
+
+test "a line that is not correct does not count" {
+    for bad in ["", "Not Found", "abc  gitvis-9.0.0-macos-arm64.tar.gz", "$SUM  gitvis-9.0-macos-arm64.tar.gz", "$SUM  gitvis-../../x-macos-arm64.tar.gz", "$SUM  gitvis--macos-arm64.tar.gz", "$SUM  gitvis-macos-arm64.tar.gz"] {
+        assert find(bad, "macos-arm64", "0.1.0").is_none()
+    }
+}
