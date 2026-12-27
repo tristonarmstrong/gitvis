@@ -1,0 +1,164 @@
+/// Updates from the releases on GitHub. It uses `curl`, so it needs no login.
+/// A release has one archive for each system, and `SHA256SUMS`. The names in that file tell the version.
+/// Only an installed copy updates. `build/gitvis` does not.
+namespace update
+
+/// The version of this program. `tools/release.sh` reads it here.
+pub const VERSION: str = "0.1.0"
+
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(Eq) pub struct Release {
+    pub version: str
+    pub file: str
+    /// SHA-256, in hexadecimal.
+    pub sum: str
+}
+
+pub enum Error {
+    /// This copy comes from the build folder.
+    NotInstalled
+    /// The words are for the user.
+    Failed(str)
+}
+
+pub fn Error.words(e: Error) -> str {
+    match e {
+        .NotInstalled => "This copy is not installed. Run ./install.sh in the project."
+        .Failed(w) => w.clone()
+    }
+}
+
+/// Finds the program that runs (`exe`) and its folder (`app`). Status 3: it is not an installed copy.
+/// `GITVIS_UPDATE_URL` is for tests.
+priv const HERE: str = """
+set -eu
+base=$${GITVIS_UPDATE_URL:-https://github.com/tristonarmstrong/gitvis/releases}
+if [ "$$(uname -s)" = Darwin ]; then exe=$$(readlink -f "$$(ps -o comm= -p "$$PPID")"); else exe=$$(readlink "/proc/$$PPID/exe"); fi
+# Linux adds this after an update.
+exe=$${exe%" (deleted)"}
+case "$$exe" in
+    */GitVis.app/Contents/MacOS/gitvis) app=$${exe%/Contents/MacOS/gitvis} ;;
+    */lib/gitvis/gitvis) app=$${exe%/gitvis} ;;
+    *) exit 3 ;;
+esac
+get() { if [ -n "$${GITVIS_UPDATE_URL:-}" ]; then curl -fsSL "$$@"; else curl -fsSL --proto =https --connect-timeout 10 "$$@"; fi; }
+"""
+
+priv const CHECK: str = """
+get --max-time 20 "$$base/latest/download/SHA256SUMS"
+"""
+
+/// Arguments: the version, the file and its checksum.
+priv const INSTALL: str = """
+version=$$1 file=$$2 sum=$$3
+fail() { echo "$$1" >&2; exit 1; }
+# In the folder of the app, a move is one step.
+tmp=$$(mktemp -d "$$(dirname "$$app")/.gitvis-update.XXXXXX") || fail "GitVis cannot write in $$(dirname "$$app")."
+trap 'rm -rf "$$tmp"' EXIT
+get --max-time 600 -o "$$tmp/file" "$$base/download/v$$version/$$file" || fail "The download failed."
+if command -v sha256sum >/dev/null; then got=$$(sha256sum "$$tmp/file"); else got=$$(shasum -a 256 "$$tmp/file"); fi
+[ "$${got%% *}" = "$$sum" ] || fail "The download has a wrong checksum."
+mkdir "$$tmp/new"
+tar -xzf "$$tmp/file" -C "$$tmp/new" || fail "The download is damaged."
+# A release that does not start must not replace one that does.
+starts() { [ "$$("$$1" --version 2>/dev/null)" = "gitvis $$version" ] || fail "The new version does not start on this computer."; }
+if [ "$$(uname -s)" = Darwin ]; then
+    new=$$tmp/new/GitVis.app
+    gh=$$(plutil -extract LSEnvironment.GITVIS_PATH raw -o - "$$app/Contents/Info.plist" 2>/dev/null) || gh=
+    plutil -replace LSEnvironment.GITVIS_PATH -string "$$gh" "$$new/Contents/Info.plist"
+    codesign --force --sign - "$$new" 2>/dev/null || fail "GitVis cannot sign the new version."
+    starts "$$new/Contents/MacOS/gitvis"
+    mv "$$app" "$$tmp/old"
+    mv "$$new" "$$app" || { mv "$$tmp/old" "$$app"; fail "GitVis cannot replace the old version."; }
+else
+    starts "$$tmp/new/gitvis"
+    mv -f "$$tmp/new/lib/libwgpu_native.so" "$$app/lib/libwgpu_native.so"
+    mv -f "$$tmp/new/gitvis" "$$app/gitvis"
+fi
+"""
+
+/// The arguments go to the new window.
+priv const RESTART: str = """
+# The old window closes first.
+if [ "$$(uname -s)" = Darwin ]; then
+    (sleep 1; exec open -n "$$app" --args "$$@") </dev/null >/dev/null 2>&1 &
+else
+    (sleep 1; exec "$$app/gitvis" "$$@") </dev/null >/dev/null 2>&1 &
+fi
+"""
+
+priv fn sh(script: str, args: [str], seconds: u64) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "$HERE$script", "gitvis"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = seconds * SECOND
+    let got = std.sys.run_bytes(cmd, 0) catch { std.sys.IoError { .. } => fail .Failed("The update took too long.") }
+    if got.status == .Code(3) { fail .NotInstalled }
+    if got.status != .Code(0) { fail .Failed((std.bytes.to_str(got.stderr.view_of()) ?? "").trim().clone()) }
+    std.bytes.to_str(got.stdout.view_of()) ?? ""
+}
+
+/// The newest release, if it is newer than this program.
+pub fn check() -> Option<Release> needs { std.sys.Process } fails { Error } {
+    let text = sh(CHECK, [], 30)?
+    let .Some(system) = system() else { return .None }
+    find(text, system, VERSION)
+}
+
+/// Downloads a release and puts it in the place of this program. The window that is open continues to run.
+pub fn install(r: Release) needs { std.sys.Process } fails { Error } { let _ = sh(INSTALL, [r.version.clone(), r.file.clone(), r.sum.clone()], 660)? }
+
+/// Starts the installed program after one second. The caller must close this one.
+pub fn restart(args: [str]) needs { std.sys.Process } fails { Error } { let _ = sh(RESTART, args, 10)? }
+
+/// The name of this system in the files of a release.
+priv fn system() -> Option<str> {
+    let .Some(arch) = std.os.host_arch_raw() else { return .None }
+    let cpu = match arch {
+        .Aarch64 => "arm64"
+        .X86_64 => "x86_64"
+    }
+    match std.os.target() {
+        .MacOs => .Some("macos-$cpu")
+        .Linux => .Some("linux-$cpu")
+        _ => .None
+    }
+}
+
+/// Finds the archive for `system` in the text of `SHA256SUMS`, if it is newer than `now`.
+priv fn find(sums: str, system: str, now: str) -> Option<Release> {
+    for line in sums.lines() {
+        let parts = line.split("  ")
+        if parts.len() != 2 || !is_sum(parts[0]) { continue }
+        let file = parts[1].trim()
+        let end = "-$system.tar.gz"
+        if !file.starts_with("gitvis-") || !file.ends_with(end) || file.len() <= 7 + end.len() { continue }
+        let version = file[7..file.len() - end.len()].clone()
+        let .Some(new) = numbers(version) else { continue }
+        let .Some(old) = numbers(now) else { continue }
+        if later(new, old) { return .Some(Release { version, file: file.clone(), sum: parts[0].clone() }) }
+    }
+    .None
+}
+
+priv fn is_sum(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The three numbers of a version. All other text is not a version.
+priv fn numbers(s: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for p in s.split(".") { out.push(std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }) }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+priv fn later(a: [u64], b: [u64]) -> bool {
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}

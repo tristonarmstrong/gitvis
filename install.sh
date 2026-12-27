@@ -24,23 +24,12 @@ fi
 
 ./build.sh
 if [ "$(uname -s)" = Darwin ]; then
-    for t in rsvg-convert iconutil codesign; do command -v "$t" >/dev/null || { echo "install.sh: install $t" >&2; exit 1; }; done
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-    new=$tmp/GitVis.app; icons=$tmp/gitvis.iconset
-    mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources" "$icons" "$prefix/bin" "$(dirname "$mac")"
-    cp build/gitvis "$new/Contents/MacOS/gitvis"
-    for s in 16 32 128 256 512; do
-        rsvg-convert -w $s -h $s data/gitvis.svg -o "$icons/icon_${s}x$s.png"
-        rsvg-convert -w $((s * 2)) -h $((s * 2)) data/gitvis.svg -o "$icons/icon_${s}x$s@2x.png"
-    done
-    iconutil -c icns "$icons" -o "$new/Contents/Resources/gitvis.icns"
-    # An app that Finder starts does not get the PATH of the shell, so the folder of `gh` goes into the app.
     gh=$(command -v gh || true)
-    cp data/Info.plist "$new/Contents/Info.plist"
-    plutil -replace LSEnvironment.GITVIS_PATH -string "${gh:+$(dirname "$gh")}" "$new/Contents/Info.plist"
-    codesign --force --sign - "$new"
+    GITVIS_PATH=${gh:+$(dirname "$gh")} tools/bundle.sh "$tmp"
+    mkdir -p "$prefix/bin" "$(dirname "$mac")"
     rm -rf "$mac"
-    mv "$new" "$mac"
+    mv "$tmp/GitVis.app" "$mac"
     ln -sf "$mac/Contents/MacOS/gitvis" "$prefix/bin/gitvis"
     echo "Installed $mac and $prefix/bin/gitvis"
     exit 0

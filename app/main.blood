@@ -3,9 +3,15 @@ namespace gitvis
 /// `gitvis` opens the list of repositories. `gitvis OWNER/NAME` or `gitvis LINK` shows a repository of GitHub, read-only.
 /// It needs the program `gh` with a login. `gitvis --busy` opens the busy sample.
 /// `gitvis --shots DIR` writes pictures of the window without a display.
+/// `gitvis --version` writes the version. `gitvis --update` installs the newest release.
 /// `gitvis --sounds DIR` writes the sounds as WAV files.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("gitvis ${update.VERSION}\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--update" { return update_now() }
     if args.len() == 2 && args[0] == "--sounds" { return sounds(args[1]) }
     provide { ui.WindowHost, sound.Speaker, std.tasks.PoolTasks } {
         if args.len() == 2 && args[0] == "--shots" { return shots(args[1]) }
@@ -19,4 +25,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.F
         }
         return run(move s)
     }
+}
+
+/// Updates without a window.
+priv fn update_now() -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    try {
+        let .Some(r) = update.check()? else {
+            std.sys.Stdio.eprintln("gitvis ${update.VERSION} is the newest version")
+            return 0
+        }
+        std.sys.Stdio.eprintln("Installing gitvis ${r.version}")
+        update.install(r)?
+        std.sys.Stdio.eprintln("Installed gitvis ${r.version}")
+        0
+    } catch { e => {
+        std.sys.Stdio.eprintln("gitvis: ${e.words()}")
+        1
+    } }
 }

@@ -3,7 +3,9 @@
 root=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "$root/build"
 if [ "$(uname -s)" = Darwin ]; then
     # A newer Blood refuses the package files, and it does not accept a pin this old in workspace.blood.
-    export BLOOD_TOOLCHAIN=0.0.19
+    [ -n "${CI:-}" ] || export BLOOD_TOOLCHAIN=0.0.19
     exec lockf -k "$root/build/.lock" blood "$@"
 fi
+# A build server has no user session of systemd, and it runs only one command.
+if [ -n "${CI:-}" ]; then exec blood "$@"; fi
 exec flock "$root/build/.lock" systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 blood "$@"

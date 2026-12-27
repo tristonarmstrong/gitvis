@@ -1,0 +1,80 @@
+# A tag such as v0.2.0 makes a release. GitVis finds it and updates itself.
+# The release has one archive for each system, and SHA256SUMS. pkg/update reads that file, so keep the names.
+name: release
+on:
+  push:
+    tags: ["v*"]
+    branches: [update] # TEMPORARY: test of the builds
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            blood: macos-arm64
+            sum: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+          - os: ubuntu-24.04
+            blood: linux-x86_64
+            sum: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+          - os: ubuntu-24.04-arm
+            blood: linux-arm64
+            sum: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the tag with the version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(tools/version.sh)"
+      - name: Install the headers and Clang 18
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev libdbus-1-dev
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(command -v clang-18)" "$RUNNER_TEMP/bin/clang"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+      - name: Install Blood 0.0.19
+        env:
+          FILE: blood-0.0.19-${{ matrix.blood }}.tar.gz
+          SUM: ${{ matrix.sum }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$FILE" "https://github.com/anomalyco/blood/releases/download/v0.0.19/$FILE"
+          echo "$SUM  $RUNNER_TEMP/$FILE" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$FILE" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: tools/b pkg fetch
+      - name: Test
+        run: |
+          for p in flow github sound update; do tools/b test "pkg/$p/"; done
+          tools/b test app/ --engine vm
+      - run: tools/release.sh
+      - name: Start the program
+        run: |
+          mkdir out && tar -xzf build/dist/*.tar.gz -C out
+          test "$(out/gitvis --version || out/GitVis.app/Contents/MacOS/gitvis --version)" = "gitvis $(tools/version.sh)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.blood }}
+          path: build/dist/*.tar.gz
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: sha256sum *.tar.gz > SHA256SUMS
+        working-directory: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "GitVis ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

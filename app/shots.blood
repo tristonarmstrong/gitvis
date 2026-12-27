@@ -84,6 +84,16 @@ priv fn home_shots(dir: str) needs { ui.WindowHost, sound.Speaker, std.sys.Stdio
     sync.phase = .Live
     sync.synced = "12 new since your last visit"
     run_state(dir, move sync, [.Shot { n: 0 }], ["synced"])
+    // The steps of an update of GitVis.
+    let newer = s.clone()
+    let release = update.Release { version: "0.2.0", file: "", sum: "" }
+    newer.update = .Ready { release: release.clone() }
+    run_state(dir, newer.clone(), [.Shot { n: 0 }], ["update"])
+    newer.update = .Failed { why: "The download has a wrong checksum.", release: move release }
+    run_state(dir, move newer, [.Shot { n: 0 }], ["update-failed"])
+    let done = new_state(false)
+    done.update = .Done
+    run_state(dir, move done, [.Size { w: 760, h: 520 }, .Shot { n: 0 }], ["update-done"])
     let bad = s.clone()
     bad.enter("a/b")
     bad.hear(.Failed { visit: bad.visit, repo: "a/b", pulls: QUICK_PULLS, why: github.Error.NotFound.words(), gone: true }, 1_000_000)
