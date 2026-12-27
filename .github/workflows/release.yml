@@ -4,7 +4,6 @@ name: release
 on:
   push:
     tags: ["v*"]
-    branches: [update] # TEMPORARY: test of the builds
 permissions:
   contents: read
 jobs:
