@@ -66,6 +66,9 @@ pub struct File {
     pub counts: Option<(u64, u64)> = .None
 }
 
+/// Somebody wrote the name of the user, and the user did not answer yet.
+pub struct Mention { pub who: str, pub text: str, pub at_s: i64 }
+
 pub struct Pull {
     pub number: u64
     pub title: str
@@ -80,6 +83,9 @@ pub struct Pull {
     pub files: Vec<File> = []
     /// The added lines, the removed lines and the files, if `files` does not have all of them.
     pub counts: Option<(u64, u64, u64)> = .None
+    /// The user is one of the assignees.
+    pub assigned: bool = false
+    pub mention: Option<Mention> = .None
 }
 
 pub struct Repo {
@@ -216,24 +222,29 @@ pub fn parse_diff(start: u64, text: [str]) -> Vec<DiffLine> {
 }
 
 /// Why a pull request waits for the user.
-@derive(Copy, Eq) pub enum Why { Review, SentBack, ChecksFailed, ReadyToMerge }
+@derive(Copy, Eq) pub enum Why { Review, SentBack, ChecksFailed, ReadyToMerge, Mentioned, Assigned }
 
 @derive(Copy, Eq) pub struct Need { pub pull: u64, pub why: Why }
 
-/// What the user must do, in the order of the pull requests.
+/// What the user must do, in the order of the pull requests. Each one has only its strongest reason.
+/// An assignment asks for nothing at this moment, so it comes last. It stays until the end of the pull request.
 pub fn Repo.needs(r: Repo) -> Vec<Need> {
     let out: Vec<Need> = []
+    let last: Vec<Need> = []
     for i in 0..r.pulls.len() {
-        let open = r.pulls[i].status != .Draft && r.pulls[i].status != .Merged && r.pulls[i].status != .Closed
+        if r.pulls[i].status == .Merged || r.pulls[i].status == .Closed { continue }
+        let ready = r.pulls[i].status != .Draft
         let mine = r.pulls[i].author == ME
         let status = r.pulls[i].status
         let checks = r.pulls[i].checks_state()
-        if !open { continue }
-        if !mine && r.pulls[i].reviewer == ME && status == .Review { out.push(Need { pull: i, why: .Review }) }
-        else if mine && status == .SentBack { out.push(Need { pull: i, why: .SentBack }) }
-        else if mine && checks == .Failed { out.push(Need { pull: i, why: .ChecksFailed }) }
+        if ready && !mine && r.pulls[i].reviewer == ME && status == .Review { out.push(Need { pull: i, why: .Review }) }
+        else if ready && mine && status == .SentBack { out.push(Need { pull: i, why: .SentBack }) }
+        else if ready && mine && checks == .Failed { out.push(Need { pull: i, why: .ChecksFailed }) }
         else if mine && status == .Accepted && checks == .Passed { out.push(Need { pull: i, why: .ReadyToMerge }) }
+        else if r.pulls[i].mention is .Some(_) { out.push(Need { pull: i, why: .Mentioned }) }
+        else if r.pulls[i].assigned { last.push(Need { pull: i, why: .Assigned }) }
     }
+    for n in last { out.push(n) }
     out
 }
 

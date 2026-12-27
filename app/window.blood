@@ -67,7 +67,8 @@ priv fn needs(mut v: ui.View<Msg>, s: State, w: f32) {
     let list = s.repo.needs()
     v.row("needs", ui.Box { w: .Fill, h: .Fixed(NEEDS_H - 1.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
         label(mut v, "title", "Needs you", words(ink(), 13.5, ui.FACE_SEMIBOLD))
-        if s.phase == .First {
+        // The quick load does not have all of them.
+        if s.phase == .First || (s.phase == .Some && list.len() == 0) {
             v.canvas("wait", ui.Size { w: 200.0, h: 12.0 }) { mut c, _t => bar_of(mut c, 0.0, 6.0, 200.0, 10.0, 0, 1.0) }
             return
         }
@@ -76,13 +77,17 @@ priv fn needs(mut v: ui.View<Msg>, s: State, w: f32) {
             return
         }
         let fits = std.num.clamp(((w - 180.0) / 270.0).floor().to_u64(), 1, 4)
-        for i in 0..std.num.min(fits, list.len()) {
+        let pages = (list.len() + fits - 1) / fits
+        let page = s.need_page % pages
+        for i in page * fits..std.num.min((page + 1) * fits, list.len()) {
             let p = s.repo.pulls[list[i].pull].clone()
             let (word, tint): (str, ui.Color) = match list[i].why {
                 .Review => ("Review for ${person(s, p.author)}", status_ink(.Info))
                 .SentBack => ("${person(s, p.reviewer)} sent this back", status_ink(.Warn))
                 .ChecksFailed => ("A check failed", status_ink(.Danger))
                 .ReadyToMerge => ("Ready to merge", status_ink(.Ok))
+                .Mentioned => (mention_words(p), status_ink(.Info))
+                .Assigned => ("Assigned to you", soft())
             }
             let st = v.style(ui.Style { bg: .Some(ground()), border_w: 1.0, border: .Some(edge()), radius: 8.0, animate: true, fade_enter: true, fade_exit: true })
             v.stack("need-${list[i].pull}", ui.Box { w: .Fixed(260.0), h: .Fixed(52.0), style: st }) { mut v =>
@@ -93,9 +98,11 @@ priv fn needs(mut v: ui.View<Msg>, s: State, w: f32) {
                 v.button_box("press", title, .Fill, .Fill, over, .Go { pull: list[i].pull })
             }
         }
-        if list.len() > fits { label(mut v, "more", "+${list.len() - fits} more", words(soft(), 12.5, ui.FACE_REGULAR)) }
+        if pages > 1 { button(mut v, "more", if page + 1 == pages { "Show first" } else { "+${list.len() - (page + 1) * fits} more" }, .Ghost, .MoreNeeds) }
     }
 }
+
+priv fn mention_words(p: flow.Pull) -> str { if p.mention is .Some(m) { "${m.who} mentioned you" } else { "" } }
 
 /// What the user decided, with a way back.
 /// `w` is the width of the part of the window for it, and `y` is its top.

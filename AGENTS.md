@@ -30,6 +30,9 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 - An update starts only with a click or with `--update`. A look for one that fails shows nothing. The names of the archives and `SHA256SUMS` are a contract with the installed copies, so do not change them.
 - GitVis changes nothing on GitHub. `record` refuses all actions when `Repo.live` is true.
 - A load adds only events with a new id. Comments of bots do not show. Main shows the merge of each branch, also without a lane.
+- "Needs you" has one card for each pull request, with the strongest reason (`Repo.needs`). An assignment comes last, stays until the end, and also shows for a draft. A mention stays until the user writes something after it. Mentions of bots do not count.
+- The newest 40 pull requests are not enough for "Needs you", so searches find all open ones that are about the user (`mine` in `github.fetch`): in the large loads, and in each fourth small load. The first screen counts with the same reasons (`parse_waiting`). Change both together.
+- The old events of a pull request that comes late go to their place in time (`Repo.take`), so they do not look new.
 - Accept and Merge are two steps. Send back needs a reason.
 - New events wait while the user reads older rows.
 - Use the widgets and colors of `ui.kit`. Make a control only if the kit has none. Exception: Accept and Merge are green, because the primary button of the kit is red.

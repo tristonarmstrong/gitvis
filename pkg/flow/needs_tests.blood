@@ -1,0 +1,33 @@
+namespace flow
+
+priv fn pull(number: u64, author: str, at_s: i64) -> LivePull {
+    LivePull { number, title: "T", branch: "b$number", author: author.clone(), news: [News { id: "o$number", what: .Open, who: author.clone(), at_s }] }
+}
+
+priv fn load_all(move pulls: Vec<LivePull>, mine: bool) -> Load { Load { name: "a/b", main: "main", me: "me", pulls: move pulls, mine } }
+
+test "an assignment stays until the end, also for a draft, and comes last" {
+    let r = live("a/b")
+    let a = LivePull { assigned: true, status: .Draft, ..pull(1, "ana", 60) }
+    let b = LivePull { assigned: true, ..pull(2, "me", 120) }
+    let c = LivePull { assigned: true, reviewer: "me", ..pull(3, "ana", 180) }
+    let d = LivePull { mention: .Some(Mention { who: "bo", text: "@me", at_s: 200 }), ..pull(4, "bo", 200) }
+    r.take(load_all([a, b.clone(), c, d], true), 600)
+    assert r.needs() == [Need { pull: 2, why: .Review }, Need { pull: 3, why: .Mentioned }, Need { pull: 0, why: .Assigned }, Need { pull: 1, why: .Assigned }]
+    // A small load does not know the mentions. A complete one does, and it also shows what is not there any more.
+    r.take(load_all([b.clone()], false), 700)
+    assert r.needs().len() == 4
+    r.take(load_all([LivePull { status: .Merged, ..b }], true), 800)
+    assert r.needs() == [Need { pull: 2, why: .Review }]
+}
+
+test "the old events of a late pull request go to their place in time" {
+    let r = live("a/b")
+    r.take(load_all([pull(1, "ana", 6000), pull(2, "ana", 12000)], true), 12000)
+    let late = pull(3, "bo", 60)
+    late.news.push(News { id: "x", what: .Comment, who: "bo", at_s: 9000 })
+    late.news.push(News { id: "y", what: .Comment, who: "bo", at_s: 15000 })
+    assert r.take(load_all([late], true), 15000) == [0, 1]
+    for i in 1..r.events.len() { assert r.events[i - 1].at <= r.events[i].at }
+    assert r.events.len() == 5
+}

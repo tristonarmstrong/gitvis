@@ -29,12 +29,56 @@ test "a name comes from a link or an address" {
     assert name_in("omarchy") is .None && name_in("") is .None && name_in("https://github.com/") is .None && name_in("a b/c") is .None
 }
 
-priv const PEEKS: str = r#"{"data":{"viewer":{"login":"me"},"r0":{"nameWithOwner":"a/b","open":{"totalCount":9},"pullRequests":{"nodes":[
-{"updatedAt":"2026-12-25T10:00:00Z","state":"OPEN","isDraft":false,"reviewDecision":null,"author":{"login":"bo"},"reviewRequests":{"nodes":[{"requestedReviewer":{"login":"me"}}]}},
-{"updatedAt":"2026-12-25T09:00:00Z","state":"OPEN","isDraft":false,"reviewDecision":"CHANGES_REQUESTED","author":{"login":"me"},"reviewRequests":{"nodes":[]}},
-{"updatedAt":"2026-12-25T08:00:00Z","state":"MERGED","isDraft":false,"reviewDecision":null,"author":null,"reviewRequests":{"nodes":[{"requestedReviewer":{"login":"me"}}]}}]}},"r1":null}}"#
+priv const PEEKS: str = r#"{"data":{"viewer":{"login":"me"},"r0":{"nameWithOwner":"a/b","open":{"totalCount":9},"pullRequests":{"nodes":[{"updatedAt":"2026-12-25T10:00:00Z"},{"updatedAt":"2026-12-25T09:00:00Z"}]}},"r1":null,
+"asked":{"nodes":[{"number":1,"isDraft":false,"repository":{"nameWithOwner":"a/b"}},{"number":2,"isDraft":true,"repository":{"nameWithOwner":"a/b"}}]},
+"own":{"nodes":[{"number":3,"isDraft":false,"repository":{"nameWithOwner":"a/b"},"reviewDecision":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
+{"number":4,"isDraft":false,"repository":{"nameWithOwner":"a/b"},"reviewDecision":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]},
+"assigned":{"nodes":[{"number":1,"isDraft":false,"repository":{"nameWithOwner":"a/b"}},{"number":2,"isDraft":true,"repository":{"nameWithOwner":"a/b"}},{"number":9,"isDraft":false,"repository":{"nameWithOwner":"c/d"}}]},
+"named":{"nodes":[]}}}"#
 
-test "a peek counts what needs the user and skips a repository that is gone" {
+test "a peek counts each pull request that needs the user one time, and skips a repository that is gone" {
     let l = parse_peeks(std.bytes.of_str(PEEKS).view_of(), 2) catch { std.json.Bad { .. } => { assert false; return } }
-    assert l.len() == 1 && l[0].name == "a/b" && l[0].open == 9 && l[0].needs == 2 && l[0].changes.len() == 3
+    // Number 4 is an own pull request that waits for others.
+    assert l.len() == 1 && l[0].name == "a/b" && l[0].open == 9 && l[0].needs == 3 && l[0].changes.len() == 2
+}
+
+/// The answer above, with an old pull request that names the user. `more` is one more comment.
+priv fn with_mention(more: str) -> flow.Load fails { std.json.Bad } {
+    let old = r#"{"id":"P2","number":2,"title":"Old","bodyText":"","isDraft":true,"state":"OPEN","createdAt":"2025-01-01T09:00:00Z","headRefName":"old","additions":0,"deletions":0,"changedFiles":0,"author":{"__typename":"User","login":"bo"},"assignees":{"nodes":[{"login":"me"}]},"reviewRequests":{"nodes":[]},"commits":{"nodes":[]},"timelineItems":{"nodes":[]},
+"reviews":{"nodes":[]},"reviewThreads":{"nodes":[{"comments":{"nodes":[{"createdAt":"2025-01-03T09:00:00Z","bodyText":"And here, @Me?","author":{"__typename":"User","login":"ana"}}]}}]},
+"comments":{"nodes":[{"createdAt":"2025-01-02T09:00:00Z","bodyText":"@me look","author":{"__typename":"User","login":"bo"}},{"createdAt":"2025-01-04T09:00:00Z","bodyText":"@me build ended","author":{"__typename":"Bot","login":"ci"}}"#
+    let head = ANSWER[0..ANSWER.len() - 2].clone()
+    parse(std.bytes.of_str("$head,\"asked\":{\"nodes\":[]},\"own\":{\"nodes\":[]},\"assigned\":{\"nodes\":[$old$more]}}]},\"named\":{\"nodes\":[$old$more]}}]}}}").view_of())?
+}
+
+test "an old pull request comes with its assignment and its last mention" {
+    let l = with_mention("") catch { std.json.Bad { .. } => { assert false; return } }
+    assert l.mine && l.pulls.len() == 2 && l.pulls[1].assigned && !l.pulls[0].assigned
+    let .Some(m) = l.pulls[1].mention else { assert false; return }
+    assert m.who == "ana" && m.text == "And here, @Me?"
+}
+
+test "an answer of the user ends a mention" {
+    let l = with_mention(",{\"createdAt\":\"2025-01-05T09:00:00Z\",\"bodyText\":\"Done\",\"author\":{\"__typename\":\"User\",\"login\":\"me\"}}") catch { std.json.Bad { .. } => { assert false; return } }
+    assert l.pulls[1].mention is .None && l.pulls[1].assigned
+}
+
+test "only the complete name is a mention" {
+    for yes in ["@me", "Hi @ME, look", "(@me)", "x @mee and @me."] { assert names(yes, "me") }
+    for no in ["me", "@mee", "@me-too", "a@me", "@someone", ""] { assert !names(no, "me") }
+}
+
+/// An open pull request of `ana`, with a review of the user (`word`) and, if `later`, a commit after it.
+priv fn reviewed(word: str, later: bool) -> bool fails { std.json.Bad } {
+    let push = if later { ",{\"__typename\":\"PullRequestCommit\",\"id\":\"k\",\"commit\":{\"messageHeadline\":\"Fix\",\"committedDate\":\"2025-01-03T09:00:00Z\",\"author\":{\"name\":\"Ana\",\"user\":null}}}" } else { "" }
+    let one = "{\"id\":\"P\",\"number\":5,\"title\":\"T\",\"state\":\"OPEN\",\"isDraft\":false,\"createdAt\":\"2025-01-01T09:00:00Z\",\"headRefName\":\"b\",\"additions\":0,\"deletions\":0,\"changedFiles\":0,\"author\":{\"login\":\"ana\"},\"repository\":{\"nameWithOwner\":\"a/b\"},\"reviewRequests\":{\"nodes\":[]},\"commits\":{\"nodes\":[]},\"timelineItems\":{\"nodes\":[{\"__typename\":\"PullRequestReview\",\"id\":\"r\",\"createdAt\":\"2025-01-02T09:00:00Z\",\"state\":\"$word\",\"bodyText\":\"x\",\"author\":{\"login\":\"me\"}}$push]}}"
+    parse_waiting(std.json.Cursor.new(std.bytes.of_str("{\"reviewed\":{\"nodes\":[$one]}}").view_of()), "me")?.len() == 1
+}
+
+test "new code after a review needs the user again" {
+    try {
+        assert reviewed("CHANGES_REQUESTED", true)?
+        assert !reviewed("CHANGES_REQUESTED", false)?
+        assert !reviewed("APPROVED", false)?
+    } catch { std.json.Bad { .. } => { assert false } }
 }

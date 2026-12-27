@@ -10,6 +10,8 @@ priv const NEXT_PULLS: u64 = 12
 priv const QUICK_PULLS: u64 = 5
 /// After this number of loads, a large one makes the copy on this computer new.
 priv const FULL_EACH: u64 = 20
+/// After this number of loads, one asks for all pull requests that are about the user. That is each minute.
+priv const MINE_EACH: u64 = 4
 /// The time between two looks for a new version of GitVis.
 priv const UPDATE_NS: u64 = 21_600_000_000_000
 /// The time between two looks at all repositories of the list.
@@ -19,7 +21,8 @@ priv const MOST_PEEKS: u64 = 12
 
 /// `visit` is the number of the visit that needs the answer. An answer for an older visit does not count.
 @derive(Eq) pub enum Job {
-    Load { visit: u64, repo: str, pulls: u64 }
+    /// `mine` asks for all pull requests that are about the user too.
+    Load { visit: u64, repo: str, pulls: u64, mine: bool }
     Files { visit: u64, repo: str, number: u64 }
     Browse { visit: u64, repo: str, number: u64 }
     Peek { repos: Vec<str> }
@@ -44,9 +47,9 @@ priv fn failed(visit: u64, repo: str, pulls: u64, e: github.Error) -> Answer { .
 
 priv fn do_job(move job: Job, dir: Option<str>) -> Option<Answer> needs { std.sys.Process, std.sys.Fs } {
     match move job {
-        .Load { visit, repo, pulls } => {
+        .Load { visit, repo, pulls, mine } => {
             try {
-                let raw = github.fetch(repo, pulls, pulls)?
+                let raw = github.fetch(repo, pulls, pulls, mine)?
                 let load = github.read(raw.view_of())?
                 // Only a large answer is a good copy for the next visit.
                 if pulls == FIRST_PULLS && dir is .Some(d) { write_answer(d, repo, raw) }
@@ -133,7 +136,7 @@ fn State.hear(mut s: State, move a: Answer, now_s: i64) {
             // The user can write another name, such as an old one. The list keeps the name that GitHub gives.
             if load.name != s.repo.name { s.pick.refuse(s.repo.name) }
             let repo = flow.live(s.repo.name)
-            repo.take(load, now_s)
+            let _ = repo.take(load, now_s)
             s.put(move repo)
             s.phase = if pulls == QUICK_PULLS { .Some } else { .Live }
             if s.phase == .Live { s.synced = s.sync_result(old == .Saved) }
@@ -185,13 +188,34 @@ priv fn State.sync_result(s: State, again: bool) -> str {
 /// Adds the news of a small load. The events that are here stay.
 priv fn State.news(mut s: State, load: flow.Load, now_s: i64) {
     let before = s.repo.needs()
-    let old = s.repo.events.len()
-    s.repo.take(load, now_s)
+    let count = s.repo.events.len()
+    let places = s.repo.take(load, now_s)
+    let old = count + places.len()
+    if places.len() > 0 { s.make_room(places) }
     // One load can have many events. More than two sounds together are noise.
     for i in old..std.num.min(s.repo.events.len(), old + 2) { s.cues.push(event_cue(s.repo.events[i])) }
-    for n in s.repo.needs() { if !before.contains(n) { s.cues = [.NeedsYou] } }
+    for n in s.repo.needs() {
+        let known = false
+        for b in before { if b.pull == n.pull { known = b.why == n.why || n.why == .Assigned } }
+        if !known {
+            s.cues = [.NeedsYou]
+            s.need_page = 0
+        }
+    }
     s.arrange(s.scroll == 0.0)
     if s.open is .Some(p) { s.ask_files(p) }
+}
+
+/// Old events came into the middle of the list, so all numbers of events after them change.
+priv fn State.make_room(mut s: State, places: Vec<u64>) {
+    let (shown, fresh) = (s.shown, s.fresh)
+    for p in places {
+        if p <= shown { s.shown += 1 }
+        if p <= fresh { s.fresh += 1 }
+    }
+    // The rows are a new list, so nothing glides or folds.
+    s.map = flow.layout(s.repo, s.shown, s.all)
+    s.list += 1
 }
 
 /// The user sees this repository now.
@@ -249,8 +273,8 @@ priv fn Desk.serve(mut d: Desk, mut s: State, dir: Option<str>, now: u64, now_s:
             s.put(move old)
             s.phase = .Saved
         }
-        if s.phase == .First { s.jobs.push(.Load { visit: s.visit, repo: repo.clone(), pulls: QUICK_PULLS }) }
-        s.jobs.push(.Load { visit: s.visit, repo, pulls: FIRST_PULLS })
+        if s.phase == .First { s.jobs.push(.Load { visit: s.visit, repo: repo.clone(), pulls: QUICK_PULLS, mine: false }) }
+        s.jobs.push(.Load { visit: s.visit, repo, pulls: FIRST_PULLS, mine: true })
         d.busy = true
         d.good = 0
         d.count = 0
@@ -260,7 +284,7 @@ priv fn Desk.serve(mut d: Desk, mut s: State, dir: Option<str>, now: u64, now_s:
     // After a long pause, the small load can miss something.
     d.count += 1
     let full = s.phase != .Live || now - d.good > PAUSE_NS * 8 || d.count % FULL_EACH == 0
-    s.jobs.push(.Load { visit: s.visit, repo, pulls: if full { FIRST_PULLS } else { NEXT_PULLS } })
+    s.jobs.push(.Load { visit: s.visit, repo, pulls: if full { FIRST_PULLS } else { NEXT_PULLS }, mine: full || d.count % MINE_EACH == 0 })
     d.busy = true
 }
 

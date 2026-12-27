@@ -61,7 +61,7 @@ GitVis is an early prototype. It only reads from GitHub and changes nothing ther
 </table>
 
 - **Watched before.** The start screen lists your repositories, with what is new since your last visit.
-- **Needs you.** One strip shows what waits for you: a review, a failed check, a change or a merge.
+- **Needs you.** One strip shows what waits for you: a review, a failed check, a change, a merge, a mention or an assignment. An assignment stays until the pull request closes, and a mention stays until you answer.
 - **Live.** GitVis asks GitHub for news every 15 seconds. New events wait while you read older ones.
 - **Quiet.** At most 7 branches show at first. One button shows the others. Comments of bots stay out.
 - **Sound.** Each action and event has its own short sound. No sound plays in the same form two times in a row.

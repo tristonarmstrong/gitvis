@@ -142,3 +142,19 @@ test "a view shows only the rows inside it, also while a card folds" {
     let (c, d, top) = visible(s, Motion { fold_row: 0, fold: 84.0 }, all + 74.0, 100.0)
     assert c == n - 1 && d == n && top < all + 84.0
 }
+
+test "an old pull request that comes late does not look new" {
+    let s = home_state()
+    s.enter("a/b")
+    s.hear(.Loaded { visit: s.visit, pulls: FIRST_PULLS, load: load_of("a/b", ["One", "Two"]) }, 6000)
+    s.scroll = 1.0
+    s.cues = []
+    let late = load_of("a/b", ["One", "Two", "Three"])
+    late.mine = true
+    late.pulls[2].assigned = true
+    late.pulls[2].news[0].at_s = 60
+    s.hear(.Loaded { visit: s.visit, pulls: NEXT_PULLS, load: move late }, 6000)
+    // It has its place at the end of the timeline, a lane and a card, and it asks for attention one time.
+    assert s.waiting() == 0 && s.fresh == s.shown && s.repo.events[0].at == 1
+    assert s.repo.needs().len() == 1 && s.map.card_top(2) is .Some(_) && s.cues == [.NeedsYou]
+}
