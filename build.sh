@@ -1,11 +1,20 @@
 #!/bin/sh
-# Build GitVis into build/gitvis. Needs blood 0.0.19, Clang, and the Linux desktop headers (Wayland, xkbcommon, xcb, HarfBuzz, FreeType, Fontconfig, D-Bus).
+# Build GitVis into build/gitvis. Needs blood 0.0.19 and Clang. Linux also needs the desktop headers (Wayland, xkbcommon, xcb, HarfBuzz, FreeType, Fontconfig, D-Bus).
 set -eu
 cd "$(dirname "$0")"
 WGPU=v29.0.1.1
 libdir=pkg/ui/linux/third_party/lib
 fail() { echo "build.sh: $*" >&2; exit 1; }
 for t in blood clang; do command -v "$t" >/dev/null || fail "install $t"; done
+
+# macOS has the GPU, text and sound libraries in the system.
+if [ "$(uname -s)" = Darwin ]; then
+    mkdir -p build
+    [ -d .blood/pkgs ] || tools/b pkg fetch
+    tools/b build gitvis.main -o build/gitvis
+    echo "Built build/gitvis"
+    exit 0
+fi
 
 # The GPU library is a prebuilt file with a fixed checksum. It is the only download.
 if [ ! -f "$libdir/libwgpu_native.so" ]; then

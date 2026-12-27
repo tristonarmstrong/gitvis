@@ -7,8 +7,8 @@
 <p>Your repository as a live timeline: who builds what, and what needs you.</p>
 
 <p>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Linux-333333?style=flat-square" alt="Platform: Linux"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/display-Wayland-4c7df0?style=flat-square" alt="Display: Wayland"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-333333?style=flat-square" alt="Platform: Linux and macOS"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/display-Wayland%20%7C%20Metal-4c7df0?style=flat-square" alt="Display: Wayland and Metal"></a>
 </p>
 
 <p>
@@ -31,7 +31,7 @@
 
 GitVis shows a GitHub repository as a vertical timeline that moves while the team works.
 You see each branch, push, check, review and merge, and the pull requests that wait for you.
-It is a native Linux app, written in [Blood](https://github.com/anomalyco/blood).
+It is a native app for Linux and macOS, written in [Blood](https://github.com/anomalyco/blood).
 
 GitVis is an early prototype. It only reads from GitHub and changes nothing there.
 
@@ -101,9 +101,10 @@ If the shell does not find `gitvis`, add `~/.local/bin` to your `PATH`.
 
 You need:
 
-- Linux on aarch64 or x86_64, with systemd and a Vulkan driver
+- Linux on aarch64 or x86_64, with systemd and a Vulkan driver, or macOS 15 or newer on Apple silicon
 - [Blood](https://github.com/anomalyco/blood/releases) 0.0.19 and Clang
-- `curl`, `unzip` and `pkg-config`
+- On Linux: `curl`, `unzip` and `pkg-config`
+- On macOS: `rsvg-convert` (`brew install librsvg`), only for `./install.sh`
 - `gh`, only for real repositories
 
 <details>
@@ -125,14 +126,17 @@ sudo pacman -S wayland libxkbcommon libxcb harfbuzz freetype2 fontconfig dbus
 build/gitvis
 ```
 
-The first build downloads one file, the GPU library [wgpu-native](https://github.com/gfx-rs/wgpu-native), and checks its checksum.
+On macOS, a newer Blood can be your default. Run `blood toolchain install 0.0.19` one time, and the scripts select it.
+`./install.sh` also makes `~/Applications/GitVis.app` there.
+
+On Linux, the first build downloads one file, the GPU library [wgpu-native](https://github.com/gfx-rs/wgpu-native), and checks its checksum.
 
 ## Limits
 
 - GitVis reads only GitHub. It loads the 40 pull requests with the newest activity.
 - GitVis keeps the list and the last answer of GitHub for each repository in `~/.local/state/gitvis`. This includes data of private repositories.
 - Accept, Merge and Send back work only in the sample. For a real repository, a button opens the pull request on GitHub.
-- We ran it only on aarch64 with GNOME on Wayland. x86_64 and X11 are not tested.
+- We ran it only on Linux aarch64 with GNOME on Wayland, and on macOS with Apple silicon. Linux x86_64 and X11 are not tested.
 - The theme is dark, and sound is always on.
 
 ## Contributing

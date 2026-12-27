@@ -1,15 +1,18 @@
 /// The window: the head, the strip of things that need the user, and the body.
 namespace gitvis
 
+/// macOS draws its three window buttons over the left end of the head.
+priv fn lead() -> f32 { if std.os.target() == .MacOs { 68.0 } else { 0.0 } }
+
 priv fn head(mut v: ui.View<Msg>, s: State, w: f32) {
     if s.place == .Pick {
-        v.row("home", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+        v.row("home", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 18.0 + lead(), right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
             logo(mut v, 28.0)
             label(mut v, "name", "GitVis", words(ink(), 17.0, ui.FACE_SEMIBOLD))
         }
         return
     }
-    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0 + lead(), right: 18.0 }, style: v.style(ui.Style { bg: .Some(paper()) }) }) { mut v =>
         v.row("title", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
             sign_button(mut v, "back", "Back to all repositories", false, .Home)
             label(mut v, "name", s.repo.name, words(ink(), 17.0, ui.FACE_SEMIBOLD))

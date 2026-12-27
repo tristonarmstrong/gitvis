@@ -5,12 +5,14 @@ A native prototype that shows a repository as a live timeline. Blood 0.0.19. The
 - `pkg/flow`: the events, the pull request rules, the layout (events to rows and lanes) and the sample. It has no UI types.
 - `pkg/github`: loads a repository through the program `gh` (one GraphQL request) and the files of a pull request. `gh` keeps the login.
 - `app`: the window. `live.blood` has the worker that loads every 15 seconds. `state.blood` has the messages, `timeline.blood` the lanes and cards, `panel.blood` the pull request view, `pick.blood` the list of repositories, `loading.blood` the gray rows of the first load, `store.blood` the saved files.
-- `pkg/sound`: `cues.blood` makes the sounds with `audio.sfx` from Blood. `c/speaker.c` mixes and plays them through ALSA.
+- `pkg/sound`: `cues.blood` makes the sounds with `audio.sfx` from Blood. `c/speaker.c` mixes them and plays them through ALSA (Linux) or an Audio Queue (macOS).
 - `pkg/ui`, `pkg/abi`: copies from `~/Projects/hemoshot` without tests. Do not edit them. One exception, approved by the user: `ui_gpu_resize` in `pkg/ui/linux/wgpu_linux.c` builds the surface of a window only with the next frame. Keep it when you copy again.
 
 ## Commands
 
 - Build: `./build.sh`, then `build/gitvis` or `build/gitvis --busy`.
+- macOS: `tools/b` selects Blood 0.0.19, because 0.0.25 refuses `pkg/ui/package.blood`. `GITVIS_PATH` in `Info.plist` tells an app from Finder where `gh` is.
+- For a test of `install.sh`, set `PREFIX` and, on macOS, `APPS` to scratch folders.
 - Install for this user, with the icon and the app menu entry: `./install.sh`. Remove: `./install.sh --remove`.
 - `build/gitvis` opens the list of repositories. The sample `rider-app` is its last row.
 - Real repository: `build/gitvis OWNER/NAME`, and `build/gitvis --shots DIR OWNER/NAME` for pictures.
